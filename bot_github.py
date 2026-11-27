@@ -7,6 +7,8 @@ import json
 import os
 import time
 import shutil
+import re
+import unicodedata
 
 
 # Persistent storage:
@@ -30,6 +32,65 @@ def persistent_file(filename):
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 VIP_USERS = ["c_naw"]
+
+
+# New configurable VIP tools (stored on persistent storage when available).
+CUSTOM_GIF_FILE = persistent_file("custom_gif_commands.json")
+ACTLIKE_SETTINGS_FILE = persistent_file("actlike_settings.json")
+
+def _load_json_dict(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            value = json.load(f)
+        return value if isinstance(value, dict) else (default or {})
+    except (OSError, json.JSONDecodeError):
+        return default or {}
+
+def _save_json(path, value):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, indent=2)
+
+def _norm(value):
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    value = value.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک")
+    value = value.replace("‌", " ")
+    return re.sub(r"\s+", " ", value).strip()
+
+def _phrase_positions(message, phrase):
+    """Whole-word/phrase matches; returns character offsets in normalized text."""
+    msg, key = _norm(message), _norm(phrase)
+    if not key:
+        return []
+    # Treat letters, digits and underscore as word characters; punctuation is a boundary.
+    pattern = r"(?<![\w])" + re.escape(key).replace(r"\ ", r"\s+") + r"(?![\w])"
+    return [m.start() for m in re.finditer(pattern, msg, flags=re.UNICODE)]
+
+def _best_trigger(message, sources):
+    """sources: iterable of (trigger, response-list, source-name)."""
+    msg = _norm(message)
+    exact = []
+    matches = []
+    for trigger, responses, source in sources:
+        key = _norm(trigger)
+        if not key:
+            continue
+        if key == msg:
+            exact.append((len(key), trigger, responses, source, 0))
+            continue
+        positions = _phrase_positions(msg, key)
+        if positions:
+            matches.append((len(key), trigger, responses, source, min(positions)))
+    pool = exact if exact else matches
+    if not pool:
+        return None
+    # Exact message first; then longest phrase; then earliest appearance.
+    return min(pool, key=lambda x: (-x[0], x[4]))
+
+custom_gif_commands = _load_json_dict(CUSTOM_GIF_FILE)
+actlike_settings = _load_json_dict(ACTLIKE_SETTINGS_FILE, {"count": 4})
+actlike_sessions = {}  # (chat_id, target_user_id) -> remaining messages
+waiting_for_custom_gif = {}  # user_id -> command phrase
+ACTLIKE_EMOJIS = ["😜", "😛", "🤫", "🤥", "🤓", "🤯", "😘"]
 
 SUBSCRIBERS_FILE = persistent_file("subscribers.json")
 waiting_for_post = set()
@@ -480,6 +541,10 @@ RFAGHT_GIF = "CgACAgQAAxkBAAOFao8QMh4Y1awzs_q7WQLtPyjsODwAAoIhAAI0-nlQJKBZO9B4C4
 CALL_GIF = "CgACAgQAAxkBAAOfap56neYzOcAqfSu3tVIET5uZAccAAj4iAALTv_hQ-1yPrzKs-yI9BA"
 SOBBING_GIF = "CgACAgQAAxkBAAOiap7tQBViqRNmOtsYTBW2xv36L6YAApoEAAJBd81Q9bxfUfnXJIo9BA"
 
+if "برو کیرم دهنت" not in custom_gif_commands:
+    custom_gif_commands["برو کیرم دهنت"] = [KIRAMDHNT_GIF]
+    _save_json(CUSTOM_GIF_FILE, custom_gif_commands)
+
 def load_members():
     if os.path.exists(MEMBERS_FILE):
         with open(MEMBERS_FILE, "r", encoding="utf-8") as f:
@@ -547,6 +612,59 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
 
         user_id = update.effective_user.id
+
+        # Custom GIF command manager: send phrase, send GIFs, then /done.
+        if update.message.text:
+            pm_text = update.message.text.strip()
+            if pm_text == "مدیریت دستورهای گیفی":
+                await update.message.reply_text("برای افزودن: addgif نام دستور\nسپس چند GIF بفرست و در پایان /done را بزن.\nبرای دیدن دستورها: listgif\nبرای حذف: deletegif نام دستور")
+                return
+            if pm_text.lower() == "listgif":
+                listing = "\n".join(f"{k} ({len(v)} GIF)" for k, v in custom_gif_commands.items()) or "هیچ دستوری ثبت نشده."
+                await update.message.reply_text(listing)
+                return
+            if pm_text.lower().startswith("deletegif "):
+                key = pm_text[9:].strip()
+                if key in custom_gif_commands:
+                    custom_gif_commands.pop(key, None); _save_json(CUSTOM_GIF_FILE, custom_gif_commands)
+                    await update.message.reply_text("✅ دستور حذف شد.")
+                else:
+                    await update.message.reply_text("این دستور پیدا نشد.")
+                return
+            if pm_text.lower().startswith("addgif "):
+                key = pm_text[7:].strip()
+                if not key:
+                    await update.message.reply_text("نام دستور را بعد از addgif بنویس.")
+                else:
+                    waiting_for_custom_gif[user_id] = key
+                    custom_gif_commands[key] = []
+                    await update.message.reply_text(f"حالا GIFهای «{key}» را بفرست؛ برای ذخیره /done")
+                return
+            if pm_text.lower() == "/done" and user_id in waiting_for_custom_gif:
+                key = waiting_for_custom_gif.pop(user_id)
+                _save_json(CUSTOM_GIF_FILE, custom_gif_commands)
+                await update.message.reply_text(f"✅ «{key}» با {len(custom_gif_commands.get(key, []))} GIF ذخیره شد.")
+                return
+            if pm_text.lower().startswith("actlike count "):
+                try:
+                    count = int(pm_text.split()[-1])
+                    if not 1 <= count <= 20: raise ValueError
+                    actlike_settings["count"] = count
+                    _save_json(ACTLIKE_SETTINGS_FILE, actlike_settings)
+                    await update.message.reply_text(f"✅ تعداد پیام‌های ACT LIKE روی {count} تنظیم شد.")
+                except ValueError:
+                    await update.message.reply_text("عدد باید بین ۱ تا ۲۰ باشد. نمونه: actlike count 4")
+                return
+        if user_id in waiting_for_custom_gif:
+            if update.message.animation:
+                key = waiting_for_custom_gif[user_id]
+                custom_gif_commands.setdefault(key, []).append(update.message.animation.file_id)
+                _save_json(CUSTOM_GIF_FILE, custom_gif_commands)
+                await update.message.reply_text("✅ GIF اضافه شد؛ GIF بعدی یا /done")
+                return
+            if update.message.text:
+                await update.message.reply_text("لطفاً GIF بفرست یا /done را بزن.")
+                return
 
         pending_media = waiting_for_schedule_action.get(user_id)
         if (
@@ -1569,6 +1687,41 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text = text.lower().strip()
 
+    # ACT LIKE: activate by replying to a user's message; then mirror that user's next N text messages.
+    is_vip = bool(update.effective_user and update.effective_user.username in VIP_USERS)
+    if update.effective_chat and update.effective_chat.type in ("group", "supergroup"):
+        if is_vip and text in ("act like him", "act like her"):
+            target_msg = update.message.reply_to_message
+            if not target_msg or not target_msg.from_user:
+                await update.message.reply_text("اول روی پیام شخص موردنظر ریپلای کن.")
+                return
+            count = max(1, min(20, int(actlike_settings.get("count", 4))))
+            actlike_sessions[(update.effective_chat.id, target_msg.from_user.id)] = count
+            await update.message.reply_text(f"ACT LIKE فعال شد؛ {count} پیام متنی بعدی.")
+            return
+        if is_vip and any(_norm(k) == _norm(text) for k in custom_gif_commands):
+            gif_key = next(k for k in custom_gif_commands if _norm(k) == _norm(text))
+            pool = custom_gif_commands.get(gif_key, [])
+            if not update.message.reply_to_message:
+                await update.message.reply_text("اول روی پیام شخص موردنظر ریپلای کن.")
+                return
+            if pool:
+                await update.message.reply_to_message.reply_animation(random.choice(pool))
+            else:
+                await update.message.reply_text("برای این دستور هنوز GIF ثبت نشده؛ از پیوی چند GIF اضافه کن.")
+            return
+        if update.effective_user and not update.effective_user.is_bot and update.message.text:
+            session_key = (update.effective_chat.id, update.effective_user.id)
+            remaining = actlike_sessions.get(session_key, 0)
+            if remaining > 0:
+                await update.message.reply_text(update.message.text + random.choice(ACTLIKE_EMOJIS))
+                remaining -= 1
+                if remaining:
+                    actlike_sessions[session_key] = remaining
+                else:
+                    actlike_sessions.pop(session_key, None)
+                return
+
     # VIP-ONLY EXEMPTION COMMANDS
     if (
         update.effective_chat
@@ -1605,34 +1758,6 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await update.message.reply_text("This user is not exempt.")
         return
-
-    # VIP DYNAMIC REPLIES
-    if (
-        update.effective_user
-        and update.effective_user.username in VIP_USERS
-    ):
-
-        matching_vip_keywords = [
-            keyword
-            for keyword, responses in vip_dynamic_replies.items()
-            if keyword.lower().strip() in text and responses
-        ]
-
-        if matching_vip_keywords:
-            keyword = max(matching_vip_keywords, key=len)
-            responses = vip_dynamic_replies[keyword]
-
-            choice = random.choice(responses)
-
-            if choice["type"] == "animation":
-                await update.message.reply_animation(choice["value"])
-
-            elif choice["type"] == "text":
-                await update.message.reply_text(choice["value"])
-
-            return
-
-
 
     # TAG ALL SAVED MEMBERS
     if update.message.text and update.message.text.lower().strip() == "تگ":
@@ -1752,198 +1877,6 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         return
 
-    # VIP response
-    if update.effective_user and update.effective_user.username in VIP_USERS:
-        if "کصکش" in text:
-            await update.message.reply_text("Exactly boss, he's just an asshole.")
-            return
-
-    if update.effective_user and update.effective_user.username in VIP_USERS:
-        if "hi" in text:
-            await update.message.reply_text("Hi boss")
-            return
-
-    if update.effective_user and update.effective_user.username in VIP_USERS:
-        if "هوملندر" in text:
-            await update.message.reply_text("My man")
-            return
-
-    if update.effective_user and update.effective_user.username in VIP_USERS:
-        if "کصشریه" in text:
-            await update.message.reply_text("Sorry, boss.")
-            return
-
-    if update.effective_user and update.effective_user.username in VIP_USERS:
-        if "کصخل" in text:
-            await update.message.reply_text("Damn boss😂😂😂")
-            return
-
-
-    # ارسال گیف با کلمه laser
-    # VIP ONLY - DO NOT USE NORMAL RESPONSES
-    if (
-        update.effective_user
-        and update.effective_user.username in VIP_USERS
-    ):
-        return
-
-    if "laser" in text:
-        await update.message.reply_animation(LASER_GIF)
-        return
-
-    if "fly" in text:
-        await update.message.reply_animation(FLY_GIF)
-        return
-
-    if "be a deep" in text:
-        await update.message.reply_animation(DEEP_GIF)
-        return
-
-    if "be soldier boy" in text:
-        await update.message.reply_animation(SOLDIERBOY_GIF)
-        return
-
-    if "عرزشی" in text:
-        await update.message.reply_animation(ARZESHI_GIF)
-        return
-
-    if "ضعیف" in text:
-        await update.message.reply_animation(ZAIF_GIF)
-        return
-
-    if "رعایت" in text:
-        await update.message.reply_animation(ZAIF_GIF)
-        return
-
-    if "bitch" in text:
-        await update.message.reply_animation(ZAIF_GIF)
-        return
-
-    if "بسه شیر" in text:
-        await update.message.reply_animation(SHIR_GIF)
-        return
-
-    if "ترکوندی شیر" in text:
-        await update.message.reply_animation(SHIR_GIF)
-        return
-
-    if "birthday" in text:
-        await update.message.reply_animation(HBD_GIF)
-        return
-
-    if "تولد" in text:
-        await update.message.reply_animation(HBD_GIF)
-        return
-
-    if "cinema" in text:
-        await update.message.reply_animation(CINEMA_GIF)
-        return
-
-    if "سینما" in text:
-        await update.message.reply_animation(CINEMA_GIF)
-        return
-
-    if "شاهکار" in text:
-        await update.message.reply_animation(CINEMA_GIF)
-        return
-
-    if "استارلایت" in text:
-        await update.message.reply_animation(STARLIGHT_GIF)
-        return
-
-    if "starlight" in text and text != "be starlight":
-        await update.message.reply_animation(STARLIGHT_GIF)
-        return
-
-    if "خامنه ای" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "خامنه" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "سید علی" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "حضرت اق" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "دلار" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "ایرانیما" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "نرخ ارز" in text:
-        await update.message.reply_animation(KHAMENEE_GIF)
-        return
-
-    if "غزه" in text:
-        await update.message.reply_animation(GORG_GIF)
-        return
-
-    if "فلسطین" in text:
-        await update.message.reply_animation(GORG_GIF)
-        return
-
-    if "وضعیت کشور" in text:
-        await update.message.reply_animation(GORG_GIF)
-        return
-
-    if "وضعیت مملکت" in text:
-        await update.message.reply_animation(GORG_GIF)
-        return
-
-    if "رفاقت" in text:
-        await update.message.reply_animation(RFAGHT_GIF)
-        return
-
-    if "گی" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "کونیه" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "جق میزنه" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "دوست پسر" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "پرنسس" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "دوست دختر" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "اوبی" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-
-    if "gay" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "lgbt" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
-    if "lgbtq" in text:
-        await update.message.reply_animation(CALL_GIF)
-        return
-
     if text == "بن" and update.message.reply_to_message:
         target_user = update.message.reply_to_message.from_user
 
@@ -1971,36 +1904,87 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
 
-    # RANDOM NORMAL REPLY: CODE + PRIVATE-DM REPLIES
-    candidates = []
-
-    for keyword, responses in dynamic_replies.items():
-        if keyword.lower().strip() in text and responses:
-            for response in responses:
-                candidates.append((response["type"], response["value"]))
-
-    for word, answer in replies.items():
-        if word in text:
+    # Unified trigger matching: exact phrase, then longest whole phrase, then earliest position.
+    sources = []
+    is_vip = bool(update.effective_user and update.effective_user.username in VIP_USERS)
+    if not is_vip:
+        for keyword, responses in dynamic_replies.items():
+            if responses:
+                sources.append((keyword, responses, "dynamic"))
+        for keyword, answer in replies.items():
             choices = answer if isinstance(answer, list) else [answer]
-
+            normalized_choices = []
             for choice in choices:
                 if isinstance(choice, str) and choice.startswith("CgAC"):
-                    candidates.append(("animation", choice))
+                    normalized_choices.append({"type": "animation", "value": choice})
                 else:
-                    candidates.append(("text", choice))
+                    normalized_choices.append({"type": "text", "value": choice})
+            if normalized_choices:
+                sources.append((keyword, normalized_choices, "static"))
 
-    if candidates:
-        reply_type, choice = random.choice(candidates)
-        nickname = nicknames.get(str(update.effective_user.id))
+    if is_vip:
+        for keyword, choices in vip_dynamic_replies.items():
+            if choices:
+                sources.append((keyword, choices, "vip"))
+        for keyword, answer in {
+            "کصکش": "Exactly boss, he's just an asshole.",
+            "hi": "Hi boss",
+            "هوملندر": "My man",
+            "کصشریه": "Sorry, boss.",
+            "کصخل": "Damn boss😂😂😂",
+        }.items():
+            sources.append((keyword, [{"type": "text", "value": answer}], "vip_static"))
 
+    # Legacy GIF triggers join the same priority system (ordinary users only).
+    gif_triggers = {
+        "laser": LASER_GIF, "fly": FLY_GIF, "be a deep": DEEP_GIF,
+        "be soldier boy": SOLDIERBOY_GIF, "عرزشی": ARZESHI_GIF,
+        "ضعیف": ZAIF_GIF, "رعایت": ZAIF_GIF, "bitch": ZAIF_GIF,
+        "بسه شیر": SHIR_GIF, "ترکوندی شیر": SHIR_GIF,
+        "birthday": HBD_GIF, "تولد": HBD_GIF, "cinema": CINEMA_GIF,
+        "سینما": CINEMA_GIF, "شاهکار": CINEMA_GIF,
+        "استارلایت": STARLIGHT_GIF, "starlight": STARLIGHT_GIF,
+        "خامنه ای": KHAMENEE_GIF, "خامنه": KHAMENEE_GIF,
+        "سید علی": KHAMENEE_GIF, "حضرت اق": KHAMENEE_GIF,
+        "دلار": KHAMENEE_GIF, "ایرانیما": KHAMENEE_GIF,
+        "نرخ ارز": KHAMENEE_GIF, "غزه": GORG_GIF,
+        "فلسطین": GORG_GIF, "وضعیت کشور": GORG_GIF,
+        "وضعیت مملکت": GORG_GIF, "رفاقت": RFAGHT_GIF,
+        "گی": CALL_GIF, "کونیه": CALL_GIF, "جق میزنه": CALL_GIF,
+        "دوست پسر": CALL_GIF, "پرنسس": CALL_GIF,
+        "دوست دختر": CALL_GIF, "اوبی": CALL_GIF,
+        "gay": CALL_GIF, "lgbt": CALL_GIF, "lgbtq": CALL_GIF,
+    }
+    if not is_vip:
+        for keyword, gif_id in gif_triggers.items():
+            if keyword == "starlight" and text == "be starlight":
+                continue
+            sources.append((keyword, [{"type": "animation", "value": gif_id}], "gif"))
+
+    best = _best_trigger(text, sources)
+    if best:
+        _, keyword, choices, source, _ = best
+        # A literal "empty" entry suppresses only this winning trigger.
+        def is_empty(item):
+            if isinstance(item, dict):
+                return str(item.get("value", "")).strip().casefold() == "empty"
+            return str(item).strip().casefold() == "empty"
+        if any(is_empty(item) for item in choices):
+            return
+        choice = random.choice(choices)
+        if isinstance(choice, dict):
+            reply_type, value = choice.get("type", "text"), choice.get("value", "")
+        else:
+            reply_type, value = "text", str(choice)
+        nickname = nicknames.get(str(update.effective_user.id)) if update.effective_user else None
         if reply_type == "animation":
-            await update.message.reply_animation(choice)
+            await update.message.reply_animation(value)
         elif reply_type == "text":
             if nickname:
-                choice = f"{choice} {nickname}"
-            await update.message.reply_text(choice)
-
+                value = f"{value} {nickname}"
+            await update.message.reply_text(value)
         return
+
 
 async def welcome_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message and update.message.new_chat_members:
