@@ -2191,7 +2191,7 @@ async def two_hour_random_mention(context: ContextTypes.DEFAULT_TYPE):
 
 
 # ======================= AURA GAME (add-on; existing features retained) =======================
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import CommandHandler, CallbackQueryHandler
 from datetime import datetime, timezone
 
@@ -2217,7 +2217,7 @@ def _aura_load():
         return d if isinstance(d,dict) else {}
     except (OSError,json.JSONDecodeError): return {}
 AURA = _aura_load()
-AURA.setdefault("groups",{}); AURA.setdefault("challenges",{}); AURA.setdefault("gif_scored",{}); AURA.setdefault("scored_messages",[]); AURA.setdefault("snitch_used",[]); AURA.setdefault("reports",{})
+AURA.setdefault("groups",{}); AURA.setdefault("challenges",{}); AURA.setdefault("gif_scored",{}); AURA.setdefault("scored_messages",[]); AURA.setdefault("snitch_used",[]); AURA.setdefault("reports",{}); AURA.setdefault("invites_awarded",[])
 
 def _aura_save():
     tmp=AURA_FILE+".tmp"
@@ -2247,6 +2247,66 @@ async def aura_start(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not await _aura_group_owner(update,context): return await update.effective_message.reply_text("Only the group owner can start AURA.")
     _ag(update.effective_chat.id)["enabled"]=True; _aura_save()
     await update.effective_message.reply_text("AURA is now enabled in this group. Players can join using /aura_join in private chat.")
+
+async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    text = (
+        "AURA GAME GUIDE\n\n"
+        "/aura_join — Join AURA in private chat\n"
+        "/aura — View your AURA score\n"
+        "/aura_profile — View a profile (reply to a player's message)\n"
+        "/aura_top — View the group leaderboard\n"
+        "/aura_quiz — Answer a quiz question\n"
+        "/aura_fight [stake] — Challenge another player\n"
+        "/aura_history — View your recent score history\n"
+        "/aura_snitch — Report suspected cheating (reply to evidence)\n"
+        "/aura_start — Enable AURA (group owner only)\n"
+        "/aura_stop — Pause AURA (group owner only)\n\n"
+        "To score another player, reply to their message with one exact scoring phrase."
+    )
+    await update.effective_message.reply_text(text)
+
+async def aura_publish_commands(app):
+    # Keep the existing startup behavior, then publish Telegram's slash-command menu.
+    await bot_started(app)
+    commands = [
+        BotCommand("aura_help", "AURA game guide"),
+        BotCommand("aura_join", "Join AURA"),
+        BotCommand("aura", "View your AURA score"),
+        BotCommand("aura_profile", "View a player profile"),
+        BotCommand("aura_top", "Group leaderboard"),
+        BotCommand("aura_quiz", "Take your AURA quiz"),
+        BotCommand("aura_fight", "Challenge a player"),
+        BotCommand("aura_history", "View score history"),
+        BotCommand("aura_snitch", "Report suspected cheating"),
+        BotCommand("aura_start", "Start AURA (group owner)"),
+        BotCommand("aura_stop", "Stop AURA (group owner)"),
+    ]
+    try:
+        await app.bot.set_my_commands(commands)
+    except Exception as e:
+        print(f"Could not publish AURA command menu: {e}")
+
+async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    msg=update.effective_message; chat=update.effective_chat; inviter=update.effective_user
+    if not msg or not msg.new_chat_members or not chat or chat.type not in ("group","supergroup"):
+        return
+    if not _ag(chat.id).get("enabled") or not inviter or inviter.is_bot:
+        return
+    inviter_player=_ap(chat.id,inviter.id)
+    if not inviter_player.get("joined") or inviter_player.get("suspicious") or _aura_active(inviter_player) or _aura_cheat_suspended(inviter_player):
+        return
+    awarded=False
+    for added in msg.new_chat_members:
+        if not added or added.is_bot or added.id==inviter.id:
+            continue
+        key=f"{chat.id}:{added.id}"
+        if key in AURA["invites_awarded"]:
+            continue
+        AURA["invites_awarded"].append(key)
+        await _aura_apply_score(context,chat.id,inviter.id,100,f"Invited real user {added.id}",None)
+        awarded=True
+    if awarded:
+        await msg.reply_text("+100 AURA for inviting a real user.")
 async def aura_stop(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not await _aura_group_owner(update,context): return await update.effective_message.reply_text("Only the group owner can stop AURA.")
     _ag(update.effective_chat.id)["enabled"]=False; _aura_save()
@@ -2275,6 +2335,10 @@ async def aura_join_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
     await _aura_send_question(context,q.from_user.id,gid,initial=True)
 async def aura_score_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat=update.effective_chat; user=update.effective_user
+    if context.args and context.args[0].lower() in ("start", "stop"):
+        if context.args[0].lower()=="start":
+            return await aura_start(update,context)
+        return await aura_stop(update,context)
     if not chat: return
     if chat.type=="private":
         lines=["YOUR AURA PROFILES"]
@@ -2492,6 +2556,8 @@ async def aura_history(update:Update,context:ContextTypes.DEFAULT_TYPE):
 def register_aura_handlers(app):
     # These handlers are registered before the existing catch-all reply handler.
     app.add_handler(CommandHandler("aura_start",aura_start), group=-1)
+    app.add_handler(CommandHandler("aura_help",aura_help), group=-1)
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS,aura_invite_reward), group=-1)
     app.add_handler(CommandHandler("aura_stop",aura_stop), group=-1)
     app.add_handler(CommandHandler("aura_join",aura_join), group=-1)
     app.add_handler(CallbackQueryHandler(aura_join_callback,pattern=r"^ajoin:"), group=-1)
@@ -2519,7 +2585,7 @@ def main():
     .read_timeout(30)
     .write_timeout(30)
     .pool_timeout(30)
-    .post_init(bot_started)
+    .post_init(aura_publish_commands)
     .build()
 )
 
