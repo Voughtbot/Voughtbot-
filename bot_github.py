@@ -1,4 +1,4 @@
-from telegram import Update, ReplyKeyboardMarkup
+from telegram import Update, ReplyKeyboardMarkup, BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 from telegram.ext import Application,MessageHandler, ContextTypes, filters
 from telegram.error import BadRequest
 from telegram import Update, ReactionTypeEmoji
@@ -2266,23 +2266,40 @@ async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(text)
 
 async def aura_publish_commands(app):
-    # Keep the existing startup behavior, then publish Telegram's slash-command menu.
-    await bot_started(app)
+    # Preserve the original startup notification, but never let it prevent
+    # Telegram's slash-command menu from being published.
+    try:
+        await bot_started(app)
+    except Exception as e:
+        print(f"Startup notification failed: {e}")
+
     commands = [
         BotCommand("aura_help", "AURA game guide"),
+        BotCommand("guide", "AURA game guide"),
         BotCommand("aura_join", "Join AURA"),
+        BotCommand("join", "Join AURA"),
         BotCommand("aura", "View your AURA score"),
         BotCommand("aura_profile", "View a player profile"),
+        BotCommand("profile", "View a player profile"),
         BotCommand("aura_top", "Group leaderboard"),
+        BotCommand("top", "Group leaderboard"),
         BotCommand("aura_quiz", "Take your AURA quiz"),
+        BotCommand("quiz", "Take your AURA quiz"),
         BotCommand("aura_fight", "Challenge a player"),
+        BotCommand("fight", "Challenge a player"),
         BotCommand("aura_history", "View score history"),
+        BotCommand("history", "View score history"),
         BotCommand("aura_snitch", "Report suspected cheating"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
     try:
+        # Publish separately to group and private chats as well as the default
+        # scope, so Telegram's "/" menu shows AURA commands in both places.
         await app.bot.set_my_commands(commands)
+        await app.bot.set_my_commands(commands, scope=BotCommandScopeAllGroupChats())
+        await app.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+        print("AURA slash-command menu published.")
     except Exception as e:
         print(f"Could not publish AURA command menu: {e}")
 
@@ -2334,6 +2351,13 @@ async def aura_join_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
     await q.edit_message_text("You have joined AURA. Your initial question is coming next.")
     await _aura_send_question(context,q.from_user.id,gid,initial=True)
 async def aura_score_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    # Explicitly route the two-word owner controls before checking player membership.
+    if context.args:
+        action = context.args[0].strip().lower()
+        if action == "start":
+            return await aura_start(update, context)
+        if action == "stop":
+            return await aura_stop(update, context)
     chat=update.effective_chat; user=update.effective_user
     if context.args and context.args[0].lower() in ("start", "stop"):
         if context.args[0].lower()=="start":
@@ -2568,6 +2592,14 @@ def register_aura_handlers(app):
     app.add_handler(CommandHandler("aura_fight",aura_fight), group=-1)
     app.add_handler(CommandHandler("aura_snitch",aura_snitch), group=-1)
     app.add_handler(CommandHandler("aura_history",aura_history), group=-1)
+    # Short English aliases shown in Telegram's slash-command menu.
+    app.add_handler(CommandHandler("guide",aura_help), group=-1)
+    app.add_handler(CommandHandler("join",aura_join), group=-1)
+    app.add_handler(CommandHandler("quiz",aura_quiz), group=-1)
+    app.add_handler(CommandHandler("fight",aura_fight), group=-1)
+    app.add_handler(CommandHandler("profile",aura_profile), group=-1)
+    app.add_handler(CommandHandler("top",aura_top), group=-1)
+    app.add_handler(CommandHandler("history",aura_history), group=-1)
     app.add_handler(CallbackQueryHandler(aura_quiz_callback,pattern=r"^aquiz:"), group=-1)
     app.add_handler(CallbackQueryHandler(aura_fight_callback,pattern=r"^afight:"), group=-1)
     app.add_handler(CallbackQueryHandler(aura_snitch_callback,pattern=r"^asnitch:"), group=-1)
