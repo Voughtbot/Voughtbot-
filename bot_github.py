@@ -565,6 +565,15 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
 
+    # Group slash commands are handled by their dedicated handlers only.
+    if (
+        update.effective_chat
+        and update.effective_chat.type in ("group", "supergroup")
+        and update.message.text
+        and re.match(r"^/\w+", update.message.text.strip())
+    ):
+        return
+
     print("MESSAGE RECEIVED:", update.message.text)
 
     global subscribers, waiting_for_post
@@ -2211,23 +2220,73 @@ AURA_QUESTIONS = [
  ("Are you satisfied with Voughtbot, and do you consider it the greatest Telegram bot ever?",200,350,-500,-400,"Voughtbot Satisfaction"),
 ]
 
+# AURA-only one-time clean reset for this release. The version marker means
+# progress is preserved on later restarts; unrelated Voughtbot files are untouched.
+AURA_RESET_VERSION = 1
+
+def _aura_empty_state():
+    return {
+        "reset_version": AURA_RESET_VERSION,
+        "groups": {},
+        "challenges": {},
+        "gif_scored": {},
+        "scored_messages": [],
+        "scoring_actions": [],
+        "snitch_used": [],
+        "reports": {},
+        "invites_awarded": [],
+    }
+
 def _aura_load():
     try:
-        with open(AURA_FILE,"r",encoding="utf-8") as f: d=json.load(f)
-        return d if isinstance(d,dict) else {}
-    except (OSError,json.JSONDecodeError): return {}
+        with open(AURA_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict) and saved.get("reset_version") == AURA_RESET_VERSION:
+            state = saved
+        else:
+            state = _aura_empty_state()
+    except (OSError, json.JSONDecodeError):
+        state = _aura_empty_state()
+    state.setdefault("groups", {})
+    state.setdefault("challenges", {})
+    state.setdefault("gif_scored", {})
+    state.setdefault("scored_messages", [])
+    state.setdefault("scoring_actions", [])
+    state.setdefault("snitch_used", [])
+    state.setdefault("reports", {})
+    state.setdefault("invites_awarded", [])
+    return state
+
 AURA = _aura_load()
-AURA.setdefault("groups",{}); AURA.setdefault("challenges",{}); AURA.setdefault("gif_scored",{}); AURA.setdefault("scored_messages",[]); AURA.setdefault("snitch_used",[]); AURA.setdefault("reports",{}); AURA.setdefault("invites_awarded",[])
 
 def _aura_save():
     tmp=AURA_FILE+".tmp"
     with open(tmp,"w",encoding="utf-8") as f: json.dump(AURA,f,ensure_ascii=False,indent=2)
     os.replace(tmp,AURA_FILE)
 
+# Persist the one-time reset immediately; subsequent launches load this versioned state.
+if not os.path.exists(AURA_FILE):
+    _aura_save()
+else:
+    try:
+        with open(AURA_FILE, "r", encoding="utf-8") as _aura_f:
+            _aura_saved_version = json.load(_aura_f).get("reset_version")
+        if _aura_saved_version != AURA_RESET_VERSION:
+            _aura_save()
+    except Exception:
+        _aura_save()
+
 def _ag(chat_id):
-    return AURA["groups"].setdefault(str(chat_id),{"enabled":False,"players":{},"reviews":{}})
-def _ap(chat_id,user_id):
-    g=_ag(chat_id); return g["players"].setdefault(str(user_id),{"score":0,"answers":{},"history":[],"joined":False,"suspended_until":0,"suspicious":False,"positive":{},"negative":{},"owner_add":{},"owner_sub":{},"quiz_last":0,"asked":[]})
+    return AURA["groups"].setdefault(str(chat_id), {"enabled": False, "players": {}, "reviews": {}})
+def _ap(chat_id, user_id):
+    g = _ag(chat_id)
+    return g["players"].setdefault(str(user_id), {
+        "score": 0, "answers": {}, "history": [], "joined": False,
+        "suspended_until": 0, "suspicious": False, "positive": {},
+        "negative": {}, "negative_targets": {}, "owner_add": {},
+        "owner_sub": {}, "quiz_last": 0, "asked": [], "expired": [],
+        "pending_question": None, "cheat_until": 0,
+    })
 def _arank(score):
     for name,threshold in AURA_RANKS:
         if score>=threshold: return name
@@ -2244,64 +2303,102 @@ async def _aura_group_owner(update, context):
 async def _aura_owner(update):
     return bool(update.effective_user and (update.effective_user.username or "").lower() in [x.lower() for x in VIP_USERS])
 async def aura_start(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or update.effective_chat.type not in ("group", "supergroup"):
+        return
     if not await _aura_group_owner(update,context): return await update.effective_message.reply_text("Only the group owner can start AURA.")
     _ag(update.effective_chat.id)["enabled"]=True; _aura_save()
-    await update.effective_message.reply_text("AURA is now enabled in this group. Players can join using /aura_join in private chat.")
+    await update.effective_message.reply_text("AURA is now enabled in this group. Players can join here with /join.")
 
 async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
     text = (
-        "AURA GAME GUIDE\n\n"
-        "/aura_join — Join AURA in private chat\n"
-        "/aura — View your AURA score\n"
-        "/aura_profile — View a profile (reply to a player's message)\n"
-        "/aura_top — View the group leaderboard\n"
-        "/aura_quiz — Answer a quiz question\n"
-        "/aura_fight [stake] — Challenge another player\n"
-        "/aura_history — View your recent score history\n"
-        "/aura_snitch — Report suspected cheating (reply to evidence)\n"
-        "/aura_start — Enable AURA (group owner only)\n"
-        "/aura_stop — Pause AURA (group owner only)\n\n"
-        "To score another player, reply to their message with one exact scoring phrase."
+        "AURA GAME GUIDE\\n\\n"
+        "AURA is a separate game in this group. Every group has its own players, scores, ranks and history.\\n\\n"
+        "COMMANDS\\n"
+        "/join — Register in this group\\n"
+        "/aura — View your score and rank\\n"
+        "/profile — View your profile (or reply to a player's message)\\n"
+        "/top — View the full group leaderboard\\n"
+        "/quiz — Request another quiz (once every 24 hours)\\n"
+        "/fight [stake] — Create a battle challenge\\n"
+        "/history — View your recent score history\\n"
+        "/guide — Show this guide\\n"
+        "/aura_start and /aura_stop — Group owner only\\n\\n"
+        "JOINING & QUIZZES\\n"
+        "Use /join in the group. Registration is one-time. You receive one initial question. "
+        "Each question can be answered only once; it expires after 2 minutes. An unanswered question costs 100 AURA. "
+        "There are 9 available questions. /quiz can be used once every 24 hours.\\n\\n"
+        "MESSAGE SCORING\\n"
+        "Reply to a player's message with exactly one phrase: "
+        "RIGHT (+2), WELL DONE (+3), EXCELLENT (+2), MASTERPIECE GIF (+5), "
+        "TRASH (-2), PURE TRASH (-3), ABSOLUTE BULLSHIT (-5), or TRASH GIF (-5). "
+        "Persian equivalents are also accepted. Extra words invalidate the phrase. "
+        "Daily limits: 10 positive and 10 negative actions per scorer; at most 3 negative actions against the same player. "
+        "A message/GIF can only be scored once.\\n\\n"
+        "RANKS\\n"
+        "HOMELANDER: 15000+ | SOLDIER BOY: 5000–14999 | BUTCHER: 3000–4999 | "
+        "BLACK NOIR: 1000–2999 | A-TRAIN: 500–999 | QUEEN MAEVE: 300–499 | "
+        "STORMFRONT: 200–299 | THE DEEP: 100–199 | HUGHIE: 0–99 | STARLIGHT: below 0.\\n\\n"
+        "BATTLES\\n"
+        "Both players must have at least the stake amount in AURA when creating/accepting a challenge. "
+        "HOMELANDER and SOLDIER BOY may stake any amount; other ranks may stake up to 300. "
+        "Only one player can accept. The challenge expires after 30 minutes. The winner receives the stake and the loser loses it. "
+        "Battle odds are determined internally and are not displayed.\\n\\n"
+        "INVITES & ANTI-CHEAT\\n"
+        "A registered player can earn +100 AURA when they invite a real human to this group; each invited person counts once. "
+        "To report a scoring-message violation, reply to the exact scoring message and send exactly «ثبت خایمالی». "
+        "The message author immediately receives a 24-hour restriction from message-based AURA scoring. "
+        "Each ordinary account can report once ever; the group owner and bot owner are exempt. "
+        "Battles, profiles, ranks and history remain available during this restriction.\\n\\n"
+        "GROUP OWNER\\n"
+        "Only the group owner can start or stop AURA. The group owner can also adjust a player's score by replying with +Aura100 or -Aura100. "
+        "The group owner's manual adjustments are limited to 10000 AURA added and 10000 AURA deducted per day; the bot owner is exempt."
     )
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
     await update.effective_message.reply_text(text)
 
 async def aura_publish_commands(app):
-    # Preserve the original startup notification, but never let it prevent
-    # Telegram's slash-command menu from being published.
     try:
         await bot_started(app)
     except Exception as e:
         print(f"Startup notification failed: {e}")
 
     commands = [
-        BotCommand("aura_help", "AURA game guide"),
         BotCommand("guide", "AURA game guide"),
-        BotCommand("aura_join", "Join AURA"),
         BotCommand("join", "Join AURA"),
         BotCommand("aura", "View your AURA score"),
-        BotCommand("aura_profile", "View a player profile"),
         BotCommand("profile", "View a player profile"),
-        BotCommand("aura_top", "Group leaderboard"),
         BotCommand("top", "Group leaderboard"),
-        BotCommand("aura_quiz", "Take your AURA quiz"),
-        BotCommand("quiz", "Take your AURA quiz"),
-        BotCommand("aura_fight", "Challenge a player"),
+        BotCommand("quiz", "Take an AURA quiz"),
         BotCommand("fight", "Challenge a player"),
-        BotCommand("aura_history", "View score history"),
         BotCommand("history", "View score history"),
-        BotCommand("aura_snitch", "Report suspected cheating"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
     try:
-        # Publish separately to group and private chats as well as the default
-        # scope, so Telegram's "/" menu shows AURA commands in both places.
-        await app.bot.set_my_commands(commands)
+        # Clear default/private scopes; publish one canonical list in groups only.
+        await app.bot.set_my_commands([])
+        await app.bot.set_my_commands([], scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_my_commands(commands, scope=BotCommandScopeAllGroupChats())
-        await app.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
-        print("AURA slash-command menu published.")
+        print("AURA group-only slash-command menu published.")
     except Exception as e:
         print(f"Could not publish AURA command menu: {e}")
+
+    # Restore pending quiz expiry timers after a process restart.
+    now = time.time()
+    for gid, group in AURA.get("groups", {}).items():
+        for uid, player in group.get("players", {}).items():
+            pending = player.get("pending_question")
+            if not pending:
+                continue
+            remaining = float(pending.get("expires_at", 0)) - now
+            data = {"chat": int(gid), "user": int(uid), "idx": int(pending["idx"]),
+                    "message": int(pending["message_id"])}
+            if remaining <= 0:
+                app.job_queue.run_once(aura_quiz_expire, 0, data=data)
+            else:
+                app.job_queue.run_once(aura_quiz_expire, remaining, data=data)
 
 async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.effective_message; chat=update.effective_chat; inviter=update.effective_user
@@ -2310,7 +2407,7 @@ async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not _ag(chat.id).get("enabled") or not inviter or inviter.is_bot:
         return
     inviter_player=_ap(chat.id,inviter.id)
-    if not inviter_player.get("joined") or inviter_player.get("suspicious") or _aura_active(inviter_player) or _aura_cheat_suspended(inviter_player):
+    if not inviter_player.get("joined") or inviter_player.get("suspicious") or _aura_active(inviter_player):
         return
     awarded=False
     for added in msg.new_chat_members:
@@ -2325,60 +2422,44 @@ async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if awarded:
         await msg.reply_text("+100 AURA for inviting a real user.")
 async def aura_stop(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or update.effective_chat.type not in ("group", "supergroup"):
+        return
     if not await _aura_group_owner(update,context): return await update.effective_message.reply_text("Only the group owner can stop AURA.")
     _ag(update.effective_chat.id)["enabled"]=False; _aura_save()
     await update.effective_message.reply_text("AURA has been paused in this group. All game activity is disabled; player data is preserved.")
 async def aura_join(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not update.effective_chat or update.effective_chat.type!="private":
-        return await update.effective_message.reply_text("Open the bot in private chat and use /aura_join.")
-    choices=[]
-    for gid,g in AURA["groups"].items():
-        if g.get("enabled"):
-            try:
-                info=await context.bot.get_chat(int(gid))
-                choices.append((gid,info.title or gid))
-            except Exception: continue
-    if not choices: return await update.message.reply_text("AURA is not currently enabled in any available group.")
-    keyboard=InlineKeyboardMarkup([[InlineKeyboardButton(title,callback_data=f"ajoin:{gid}")] for gid,title in choices])
-    await update.message.reply_text("Choose the group where you want to join AURA:",reply_markup=keyboard)
-async def aura_join_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    try: gid=int(q.data.split(":",1)[1])
-    except Exception: return
-    g=_ag(gid)
-    if not g.get("enabled"): return await q.edit_message_text("AURA is no longer enabled in this group.")
-    p=_ap(gid,q.from_user.id); p["joined"]=True; p["quiz_last"]=time.time(); _aura_save()
-    await q.edit_message_text("You have joined AURA. Your initial question is coming next.")
-    await _aura_send_question(context,q.from_user.id,gid,initial=True)
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    if not _ag(chat.id).get("enabled"):
+        return await msg.reply_text("AURA is not active here.")
+    p = _ap(chat.id, user.id)
+    if p.get("joined"):
+        return await msg.reply_text("You are already registered in AURA.")
+    p["joined"] = True
+    p["quiz_last"] = time.time()
+    _aura_save()
+    await msg.reply_text("You have joined AURA. Your initial question is below.")
+    await _aura_send_question(context, user.id, chat.id, initial=True)
+
 async def aura_score_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    # Explicitly route the two-word owner controls before checking player membership.
-    if context.args:
-        action = context.args[0].strip().lower()
-        if action == "start":
-            return await aura_start(update, context)
-        if action == "stop":
-            return await aura_stop(update, context)
-    chat=update.effective_chat; user=update.effective_user
-    if context.args and context.args[0].lower() in ("start", "stop"):
-        if context.args[0].lower()=="start":
-            return await aura_start(update,context)
-        return await aura_stop(update,context)
-    if not chat: return
-    if chat.type=="private":
-        lines=["YOUR AURA PROFILES"]
-        for gid,g in AURA["groups"].items():
-            p=g.get("players",{}).get(str(user.id))
-            if p and p.get("joined"):
-                try: title=(await context.bot.get_chat(int(gid))).title or gid
-                except Exception: title=gid
-                lines.append(f"{title}: {p.get('score',0)} AURA — {_arank(p.get('score',0))}")
-        return await update.message.reply_text("\n".join(lines) if len(lines)>1 else "You have not joined AURA in any group yet. Use /aura_join to join a group.")
-    p=_ap(chat.id,user.id)
-    if not p.get("joined"): return await update.message.reply_text("You have not joined AURA. Use /aura_join first.")
-    await update.message.reply_text(f"**{user.first_name}**\nAURA: {p['score']}\nRank: {_arank(p['score'])}",parse_mode="Markdown")
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    if not _ag(chat.id).get("enabled"):
+        return await update.effective_message.reply_text("AURA is not active here.")
+    p = _ap(chat.id, user.id)
+    if not p.get("joined"):
+        return await update.effective_message.reply_text("Join AURA first with /join.")
+    await update.effective_message.reply_text(
+        f"{user.first_name}\\nAURA: {p['score']}\\nRank: {_arank(p['score'])}"
+    )
 async def aura_profile(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat=update.effective_chat
-    if not chat or chat.type not in ("group","supergroup"): return await update.effective_message.reply_text("Use this command in your AURA group.")
+    if not chat or chat.type not in ("group","supergroup"): return
     target=update.effective_message.reply_to_message.from_user if update.effective_message.reply_to_message else update.effective_user
     p=_ap(chat.id,target.id)
     if not p.get("joined"): return await update.effective_message.reply_text("This user has not joined AURA.")
@@ -2390,7 +2471,7 @@ async def aura_profile(update:Update,context:ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("\n".join(lines))
 async def aura_top(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat=update.effective_chat
-    if not chat or chat.type not in ("group","supergroup"): return await update.effective_message.reply_text("Use this command in your AURA group.")
+    if not chat or chat.type not in ("group","supergroup"): return
     g=_ag(chat.id); players=[(int(uid),p) for uid,p in g["players"].items() if p.get("joined")]
     players.sort(key=lambda x:x[1].get("score",0),reverse=True)
     if not players: return await update.effective_message.reply_text("No AURA players yet.")
@@ -2414,114 +2495,275 @@ async def _aura_apply_score(context,chat_id,target_id,amount,reason,actor_id=Non
         except Exception as e: print(f"AURA auto-ban failed: {e}")
     return True
 async def aura_score_phrase(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    msg=update.effective_message; chat=update.effective_chat; actor=update.effective_user
-    if not msg or not msg.text or not msg.reply_to_message or not chat or chat.type not in ("group","supergroup") or not _ag(chat.id).get("enabled"): return
-    phrase=_norm(msg.text)
-    if phrase not in AURA_POSITIVE and phrase not in AURA_NEGATIVE: return
-    if not _ag(chat.id).get("enabled"): return
-    scored_key=f"{chat.id}:{msg.reply_to_message.message_id}"
-    if scored_key in AURA["scored_messages"]: return
-    target=msg.reply_to_message.from_user
-    if not target or target.is_bot or target.id==actor.id: return
-    g=_ag(chat.id); ap=_ap(chat.id,actor.id); tp=_ap(chat.id,target.id)
-    if not ap.get("joined") or not tp.get("joined") or ap.get("suspicious") or _aura_active(ap) or _aura_cheat_suspended(ap) or _aura_cheat_suspended(tp): return
-    positive=phrase in AURA_POSITIVE; amount=(AURA_POSITIVE if positive else AURA_NEGATIVE)[phrase]
-    key="positive" if positive else "negative"; day=_aura_day(); used=ap.setdefault(key,{})
-    used[day]=int(used.get(day,0))
-    if used[day]>=10: return await msg.reply_text("Daily scoring limit reached.")
+    msg = update.effective_message
+    chat = update.effective_chat
+    actor = update.effective_user
+    if not msg or not msg.text or not msg.reply_to_message or not chat or chat.type not in ("group", "supergroup") or not _ag(chat.id).get("enabled"):
+        return
+    phrase = _norm(msg.text)
+    if phrase not in AURA_POSITIVE and phrase not in AURA_NEGATIVE:
+        return
+    scored_key = f"{chat.id}:{msg.reply_to_message.message_id}"
+    if scored_key in AURA["scored_messages"]:
+        return
+    target = msg.reply_to_message.from_user
+    if not target or target.is_bot or target.id == actor.id:
+        return
+    ap = _ap(chat.id, actor.id)
+    tp = _ap(chat.id, target.id)
+    if not ap.get("joined") or not tp.get("joined") or ap.get("suspicious") or _aura_active(ap) or _aura_cheat_suspended(tp):
+        return
+    positive = phrase in AURA_POSITIVE
+    amount = (AURA_POSITIVE if positive else AURA_NEGATIVE)[phrase]
+    key = "positive" if positive else "negative"
+    day = _aura_day()
+    used = ap.setdefault(key, {})
+    used[day] = int(used.get(day, 0))
+    if used[day] >= 10:
+        return await msg.reply_text("Daily scoring limit reached.")
+    target_counter = None
     if not positive:
-        per=ap.setdefault("negative_targets",{}); tkey=f"{day}:{target.id}"
-        if per.get(tkey,0)>=3: return await msg.reply_text("Daily negative-scoring limit for this player reached.")
-        per[tkey]=per.get(tkey,0)+1
-    if phrase in ("گیف شاهکار","masterpiece gif","گیف کصشر","trash gif"):
-        media=msg.reply_to_message.animation or msg.reply_to_message.document
-        if not media: return
-        unique=media.file_unique_id
-        if unique in AURA["gif_scored"]: return
-        AURA["gif_scored"][unique]=target.id
-    used[day]+=1
+        target_counter = ap.setdefault("negative_targets", {})
+        tkey = f"{day}:{target.id}"
+        if target_counter.get(tkey, 0) >= 3:
+            return await msg.reply_text("Daily negative-scoring limit for this player reached.")
+    gif_unique = None
+    if phrase in ("گیف شاهکار", "masterpiece gif", "گیف کصشر", "trash gif"):
+        media = msg.reply_to_message.animation or msg.reply_to_message.document
+        if not media:
+            return
+        gif_unique = media.file_unique_id
+        if gif_unique in AURA["gif_scored"]:
+            return
+    applied = await _aura_apply_score(context, chat.id, target.id, amount, phrase, actor.id)
+    if not applied:
+        return
+    used[day] += 1
+    if target_counter is not None:
+        target_counter[tkey] = target_counter.get(tkey, 0) + 1
+    if gif_unique:
+        AURA["gif_scored"][gif_unique] = target.id
     AURA["scored_messages"].append(scored_key)
-    await _aura_apply_score(context,chat.id,target.id,amount,phrase,actor.id); _aura_save()
+    AURA["scoring_actions"].append(f"{chat.id}:{msg.message_id}")
+    _aura_save()
     await msg.reply_text(f"{amount:+} AURA")
+
 async def _aura_send_question(context,user_id,chat_id,initial=False):
-    p=_ap(chat_id,user_id)
-    remaining=[i for i in range(len(AURA_QUESTIONS)) if str(i) not in p.get("asked",[])]
-    if not remaining: return
-    idx=random.choice(remaining); p.setdefault("asked",[]).append(str(idx))
-    if not initial: p["quiz_last"]=time.time()
-    _aura_save(); q=AURA_QUESTIONS[idx]
-    keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("1 - 👍🏼 YES",callback_data=f"aquiz:{chat_id}:{user_id}:{idx}:1"),InlineKeyboardButton("2 - 👎🏼 NO",callback_data=f"aquiz:{chat_id}:{user_id}:{idx}:0")]])
-    sent=await context.bot.send_message(chat_id=user_id,text=q[0]+"\n\nYou have 2 minutes to answer.",reply_markup=keyboard)
-    context.job_queue.run_once(aura_quiz_expire,120,data={"chat":chat_id,"user":user_id,"idx":idx,"message":sent.message_id,"private":True},name=f"auraquiz:{chat_id}:{user_id}:{idx}")
+    p = _ap(chat_id, user_id)
+    if p.get("pending_question"):
+        return None
+    remaining = [i for i in range(len(AURA_QUESTIONS)) if str(i) not in p.get("asked", [])]
+    if not remaining:
+        return None
+    idx = random.choice(remaining)
+    p.setdefault("asked", []).append(str(idx))
+    if not initial:
+        p["quiz_last"] = time.time()
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("1 - 👍🏼 YES", callback_data=f"aquiz:{chat_id}:{user_id}:{idx}:1"),
+        InlineKeyboardButton("2 - 👎🏼 NO", callback_data=f"aquiz:{chat_id}:{user_id}:{idx}:0")
+    ]])
+    sent = await context.bot.send_message(
+        chat_id=chat_id,
+        text=AURA_QUESTIONS[idx][0] + "\\n\\nYou have 2 minutes to answer.",
+        reply_markup=keyboard
+    )
+    p["pending_question"] = {
+        "idx": idx, "message_id": sent.message_id,
+        "expires_at": time.time() + 120
+    }
+    _aura_save()
+    context.job_queue.run_once(
+        aura_quiz_expire, 120,
+        data={"chat": chat_id, "user": user_id, "idx": idx, "message": sent.message_id},
+        name=f"auraquiz:{chat_id}:{user_id}:{idx}"
+    )
+    return sent
+
 async def aura_quiz(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    chat=update.effective_chat; user=update.effective_user
-    if not chat or chat.type not in ("group","supergroup") or not _ag(chat.id).get("enabled"): return await update.effective_message.reply_text("AURA is not active here.")
-    p=_ap(chat.id,user.id)
-    if not p.get("joined"): return await update.effective_message.reply_text("Join AURA first with /aura_join.")
-    if p.get("suspicious") or _aura_active(p) or _aura_cheat_suspended(p): return await update.effective_message.reply_text("Quiz access is temporarily restricted.")
-    now=time.time()
-    if now-float(p.get("quiz_last",0))<86400: return await update.effective_message.reply_text("You can request another quiz once every 24 hours.")
-    remaining=[i for i in range(len(AURA_QUESTIONS)) if str(i) not in p.get("asked",[])]
-    if not remaining: return await update.effective_message.reply_text("You have completed all available questions.")
-    await _aura_send_question(context,user.id,chat.id)
-    await update.effective_message.reply_text("Your quiz has been sent in private chat.")
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    if not _ag(chat.id).get("enabled"):
+        return await msg.reply_text("AURA is not active here.")
+    p = _ap(chat.id, user.id)
+    if not p.get("joined"):
+        return await msg.reply_text("Join AURA first with /join.")
+    if p.get("suspicious") or _aura_active(p):
+        return await msg.reply_text("Quiz access is temporarily restricted.")
+    if p.get("pending_question"):
+        return await msg.reply_text("You already have an unanswered question.")
+    now = time.time()
+    if now - float(p.get("quiz_last", 0)) < 86400:
+        return await msg.reply_text("You can request another quiz once every 24 hours.")
+    remaining = [i for i in range(len(AURA_QUESTIONS)) if str(i) not in p.get("asked", [])]
+    if not remaining:
+        return await msg.reply_text("You have completed all available questions.")
+    sent = await _aura_send_question(context, user.id, chat.id)
+    if not sent:
+        return await msg.reply_text("No quiz question is available.")
+    await msg.reply_text("Your quiz question is posted in this group.")
+
 async def aura_quiz_expire(context:ContextTypes.DEFAULT_TYPE):
-    d=context.job.data; p=_ap(d["chat"],d["user"])
-    if str(d["idx"]) in p.get("answers",{}): return
-    p.setdefault("expired",[]).append(str(d["idx"]))
-    p["score"]=int(p.get("score",0))-100; p.setdefault("history",[]).append({"time":time.time(),"amount":-100,"reason":"quiz timeout"}); _aura_save()
-    try: await context.bot.edit_message_text(chat_id=d.get("user") if d.get("private") else d["chat"],message_id=d["message"],text="Time is up. -100 AURA.")
-    except Exception: pass
+    d = context.job.data
+    p = _ap(d["chat"], d["user"])
+    pending = p.get("pending_question")
+    if not pending or int(pending.get("idx", -1)) != int(d["idx"]):
+        return
+    if str(d["idx"]) in p.get("answers", {}) or str(d["idx"]) in p.get("expired", []):
+        return
+    if time.time() < float(pending.get("expires_at", 0)):
+        return
+    p.setdefault("expired", []).append(str(d["idx"]))
+    p["pending_question"] = None
+    p["score"] = int(p.get("score", 0)) - 100
+    p.setdefault("history", []).append({"time": time.time(), "amount": -100, "reason": "quiz timeout"})
+    _aura_save()
+    try:
+        await context.bot.edit_message_text(
+            chat_id=d["chat"], message_id=d["message"], text="Time is up. -100 AURA."
+        )
+    except Exception:
+        pass
+
 async def aura_quiz_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    try: _,chat,user,idx,answer=q.data.split(":"); chat=int(chat); user=int(user); idx=int(idx); answer=int(answer)
-    except Exception: return
-    if q.from_user.id!=user: return await q.answer("This quiz belongs to another player.",show_alert=True)
-    p=_ap(chat,user); k=str(idx)
-    if k in p.get("answers",{}): return await q.edit_message_text("This question has already been answered.")
-    if k in p.get("expired",[]): return await q.edit_message_text("This question has expired.")
-    item=AURA_QUESTIONS[idx]; yes=answer==1; lo,hi=(item[1],item[2]) if yes else (item[3],item[4]); points=random.randint(min(lo,hi),max(lo,hi))
-    p.setdefault("answers",{})[k]="YES" if yes else "NO"; p["score"]=int(p.get("score",0))+points; p.setdefault("history",[]).append({"time":time.time(),"amount":points,"reason":"quiz"}); _aura_save()
-    await q.edit_message_text(f"Answer recorded: {'YES' if yes else 'NO'}\n{points:+} AURA")
+    q = update.callback_query
+    try:
+        _, chat_id, user_id, idx, answer = q.data.split(":")
+        chat_id, user_id, idx, answer = int(chat_id), int(user_id), int(idx), int(answer)
+    except Exception:
+        await q.answer()
+        return
+    if q.from_user.id != user_id:
+        return await q.answer("This quiz belongs to another player.", show_alert=True)
+    if not q.message or q.message.chat.id != chat_id:
+        return await q.answer("This quiz belongs to another group.", show_alert=True)
+    p = _ap(chat_id, user_id)
+    key = str(idx)
+    pending = p.get("pending_question")
+    if key in p.get("answers", {}):
+        return await q.answer("This question has already been answered.", show_alert=True)
+    if key in p.get("expired", []) or not pending or int(pending.get("idx", -1)) != idx:
+        return await q.answer("This question has expired.", show_alert=True)
+    if time.time() >= float(pending.get("expires_at", 0)):
+        p.setdefault("expired", []).append(key)
+        p["pending_question"] = None
+        p["score"] = int(p.get("score", 0)) - 100
+        p.setdefault("history", []).append({"time": time.time(), "amount": -100, "reason": "quiz timeout"})
+        _aura_save()
+        try:
+            await q.edit_message_text("Time is up. -100 AURA.")
+        except Exception:
+            pass
+        return await q.answer("This question has expired.", show_alert=True)
+    item = AURA_QUESTIONS[idx]
+    yes = answer == 1
+    lo, hi = (item[1], item[2]) if yes else (item[3], item[4])
+    points = random.randint(min(lo, hi), max(lo, hi))
+    p.setdefault("answers", {})[key] = "YES" if yes else "NO"
+    p["pending_question"] = None
+    p["score"] = int(p.get("score", 0)) + points
+    p.setdefault("history", []).append({"time": time.time(), "amount": points, "reason": "quiz"})
+    _aura_save()
+    await q.answer()
+    await q.edit_message_text(f"Answer recorded: {'YES' if yes else 'NO'}\\n{points:+} AURA")
+
 async def aura_fight(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    chat=update.effective_chat; user=update.effective_user
-    if not chat or chat.type not in ("group","supergroup") or not _ag(chat.id).get("enabled"): return await update.effective_message.reply_text("AURA is not active here.")
-    p=_ap(chat.id,user.id)
-    if not p.get("joined") or p.get("suspicious") or _aura_active(p): return await update.effective_message.reply_text("You cannot start a battle right now.")
-    if not context.args or not context.args[0].isdigit(): return await update.effective_message.reply_text("Usage: /aura_fight <stake>")
-    stake=int(context.args[0]); rank=_arank(p["score"])
-    if stake<1 or (rank not in ("HOMELANDER","SOLDIER BOY") and stake>300): return await update.effective_message.reply_text("Invalid stake for your rank.")
-    cid=str(int(time.time()*1000))+str(user.id); AURA["challenges"][cid]={"chat":chat.id,"challenger":user.id,"stake":stake,"created":time.time(),"status":"open"}; _aura_save()
-    kb=InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ ACCEPT CHALLENGE",callback_data=f"afight:{cid}")]])
-    sent=await update.effective_message.reply_text(f"Is anyone willing to fight {user.full_name} for {stake} AURA?",reply_markup=kb)
-    context.job_queue.run_once(aura_expire_challenge,1800,data={"id":cid,"chat":chat.id,"message":sent.message_id},name=f"aura-fight:{cid}")
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    if not _ag(chat.id).get("enabled"):
+        return await msg.reply_text("AURA is not active here.")
+    p = _ap(chat.id, user.id)
+    if not p.get("joined") or p.get("suspicious") or _aura_active(p):
+        return await msg.reply_text("You cannot start a battle right now.")
+    if not context.args or not context.args[0].isdigit():
+        return await msg.reply_text("Usage: /fight <stake>")
+    stake = int(context.args[0])
+    rank = _arank(p["score"])
+    if stake < 1 or (rank not in ("HOMELANDER", "SOLDIER BOY") and stake > 300):
+        return await msg.reply_text("Invalid stake for your rank.")
+    if int(p.get("score", 0)) < stake:
+        return await msg.reply_text("You must have at least the stake amount in AURA.")
+    cid = str(int(time.time() * 1000)) + str(user.id)
+    AURA["challenges"][cid] = {
+        "chat": chat.id, "challenger": user.id, "stake": stake,
+        "created": time.time(), "status": "open"
+    }
+    _aura_save()
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ ACCEPT CHALLENGE", callback_data=f"afight:{cid}")]])
+    sent = await msg.reply_text(
+        f"Is anyone willing to fight {user.full_name} for {stake} AURA?",
+        reply_markup=kb
+    )
+    context.job_queue.run_once(
+        aura_expire_challenge, 1800,
+        data={"id": cid, "chat": chat.id, "message": sent.message_id},
+        name=f"aura-fight:{cid}"
+    )
+
 async def aura_expire_challenge(context:ContextTypes.DEFAULT_TYPE):
-    d=context.job.data; c=AURA["challenges"].get(d["id"])
-    if c and c.get("status")=="open":
-        c["status"]="expired"; _aura_save()
-        try: await context.bot.edit_message_text(chat_id=d["chat"],message_id=d["message"],text="This AURA challenge has expired.")
-        except Exception: pass
+    d = context.job.data
+    challenge = AURA["challenges"].get(d["id"])
+    if challenge and challenge.get("status") == "open":
+        challenge["status"] = "expired"
+        _aura_save()
+        try:
+            await context.bot.edit_message_text(
+                chat_id=d["chat"], message_id=d["message"], text="This AURA challenge has expired."
+            )
+        except Exception:
+            pass
+
 async def aura_fight_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer(); cid=q.data.split(":",1)[1]; c=AURA["challenges"].get(cid)
-    if not c or c.get("status")!="open" or time.time()-c["created"]>1800: return await q.edit_message_text("This challenge has expired.")
-    uid=q.from_user.id; chat=c["chat"]
-    if uid==c["challenger"]: return await q.answer("You cannot accept your own challenge.",show_alert=True)
-    a=_ap(chat,c["challenger"]); b=_ap(chat,uid)
-    if not b.get("joined") or b.get("suspicious") or _aura_active(b) or a.get("suspicious") or _aura_active(a): return await q.answer("You are not eligible for this battle.",show_alert=True)
-    c["status"]="done"
-    ra,rb=_arank(a["score"]),_arank(b["score"]); odds={"HOMELANDER":80,"SOLDIER BOY":65,"BUTCHER":55}
-    if ra==rb: chance=50
+    q = update.callback_query
+    cid = q.data.split(":", 1)[1]
+    challenge = AURA["challenges"].get(cid)
+    if not challenge or challenge.get("status") != "open" or time.time() - challenge["created"] > 1800:
+        await q.answer("This challenge has expired.", show_alert=True)
+        return
+    chat_id = int(challenge["chat"])
+    if not q.message or q.message.chat.id != chat_id:
+        return await q.answer("This challenge belongs to another group.", show_alert=True)
+    uid = q.from_user.id
+    challenger_id = int(challenge["challenger"])
+    stake = int(challenge["stake"])
+    if uid == challenger_id:
+        return await q.answer("You cannot accept your own challenge.", show_alert=True)
+    challenger = _ap(chat_id, challenger_id)
+    accepter = _ap(chat_id, uid)
+    if (not accepter.get("joined") or accepter.get("suspicious") or _aura_active(accepter)
+            or challenger.get("suspicious") or _aura_active(challenger)):
+        return await q.answer("You are not eligible for this battle.", show_alert=True)
+    if int(challenger.get("score", 0)) < stake or int(accepter.get("score", 0)) < stake:
+        return await q.answer("Both players must still have at least the stake amount.", show_alert=True)
+    challenge["status"] = "done"
+    ra, rb = _arank(challenger["score"]), _arank(accepter["score"])
+    odds = {"HOMELANDER": 80, "SOLDIER BOY": 65, "BUTCHER": 55}
+    if ra == rb:
+        chance = 50
     else:
-        a_is_higher=next(i for i,x in enumerate(AURA_RANKS) if x[0]==ra)<next(i for i,x in enumerate(AURA_RANKS) if x[0]==rb)
-        higher=ra if a_is_higher else rb
-        higher_chance=odds.get(higher,50)
-        chance=higher_chance if a_is_higher else 100-higher_chance
-    challenger_wins=random.randrange(100)<chance
-    winner,loser=(c["challenger"],uid) if challenger_wins else (uid,c["challenger"])
-    await _aura_apply_score(context,chat,winner,c["stake"],"battle win",loser)
-    # Loser deduction is allowed to make a negative balance.
-    lp=_ap(chat,loser); lp["score"]-=c["stake"]; lp.setdefault("history",[]).append({"time":time.time(),"amount":-c["stake"],"reason":"battle loss","actor":winner}); _aura_save()
-    await q.edit_message_text(f"🏆 {('Challenger' if winner==c['challenger'] else q.from_user.first_name)} wins!\n+{c['stake']} AURA")
+        a_is_higher = next(i for i, x in enumerate(AURA_RANKS) if x[0] == ra) < next(i for i, x in enumerate(AURA_RANKS) if x[0] == rb)
+        higher = ra if a_is_higher else rb
+        higher_chance = odds.get(higher, 50)
+        chance = higher_chance if a_is_higher else 100 - higher_chance
+    challenger_wins = random.randrange(100) < chance
+    winner, loser = (challenger_id, uid) if challenger_wins else (uid, challenger_id)
+    winner_profile = _ap(chat_id, winner)
+    loser_profile = _ap(chat_id, loser)
+    winner_profile["score"] = int(winner_profile.get("score", 0)) + stake
+    winner_profile.setdefault("history", []).append({"time": time.time(), "amount": stake, "reason": "battle win", "actor": loser})
+    loser_profile["score"] = int(loser_profile.get("score", 0)) - stake
+    loser_profile.setdefault("history", []).append({"time": time.time(), "amount": -stake, "reason": "battle loss", "actor": winner})
+    _aura_save()
+    winner_name = q.from_user.first_name if winner == uid else "Challenger"
+    await q.answer()
+    await q.edit_message_text(f"🏆 {winner_name} wins!\\n+{stake} AURA")
+
 async def aura_owner_score(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.effective_message; chat=update.effective_chat
     if not msg or not msg.reply_to_message or not chat or chat.type not in ("group","supergroup"): return
@@ -2540,37 +2782,37 @@ async def aura_owner_score(update:Update,context:ContextTypes.DEFAULT_TYPE):
         return await msg.reply_text("That user has not joined AURA in this group.")
     await _aura_apply_score(context,chat.id,target.id,amount,"group owner adjustment",update.effective_user.id); _aura_save()
     await msg.reply_text(f"AURA updated: {amount:+}")
-async def aura_snitch(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    msg=update.effective_message; chat=update.effective_chat; user=update.effective_user
-    if not msg.reply_to_message or not chat or chat.type not in ("group","supergroup"): return await msg.reply_text("Reply to the suspected player's message with /aura_snitch.")
-    if user.id in AURA["snitch_used"] or _ap(chat.id,user.id).get("snitch_disabled"): return await msg.reply_text("You have already used your one-time SNITCH report.")
-    target=msg.reply_to_message.from_user
-    if not target or target.id==user.id: return
-    rid=str(int(time.time()*1000)); AURA["snitch_used"].append(user.id); AURA["reports"][rid]={"chat":chat.id,"reporter":user.id,"target":target.id,"message":msg.reply_to_message.message_id,"status":"pending"}; _aura_save()
-    kb=InlineKeyboardMarkup([[InlineKeyboardButton("Confirm cheating",callback_data=f"asnitch:{rid}:yes")],[InlineKeyboardButton("False intentional report",callback_data=f"asnitch:{rid}:false")],[InlineKeyboardButton("Insufficient evidence",callback_data=f"asnitch:{rid}:no")]])
-    # Notify project owner privately; owner review is explicit.
-    for owner in VIP_USERS:
-        try:
-            await context.bot.send_message(chat_id="@"+owner,text=f"AURA SNITCH report {rid}\nGroup: {chat.title}\nReporter: {user.id}\nTarget: {target.id}\nEvidence message: {msg.reply_to_message.message_id}",reply_markup=kb)
-        except Exception: pass
-    await msg.reply_text("SNITCH report submitted for review. A report alone does not trigger suspension.")
-async def aura_snitch_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    _,rid,decision=q.data.split(":"); r=AURA["reports"].get(rid)
-    allowed=(q.from_user.username or "").lower() in [x.lower() for x in VIP_USERS]
-    if not allowed and r:
-        try:
-            member=await context.bot.get_chat_member(r["chat"],q.from_user.id)
-            allowed=member.status=="creator"
-        except Exception: allowed=False
-    if not allowed: return await q.answer("Only the bot owner or group owner can review this report.",show_alert=True)
-    if not r or r.get("status")!="pending": return await q.edit_message_text("This report has already been reviewed.")
-    r["status"]={"yes":"confirmed_cheating","false":"false_intentional","no":"dismissed_no_finding"}.get(decision,"dismissed_no_finding")
-    if decision=="yes":
-        p=_ap(r["chat"],r["target"]); p["cheat_until"]=time.time()+86400
-    elif decision=="false":
-        p=_ap(r["chat"],r["reporter"]); p["cheat_until"]=time.time()+86400; p["snitch_disabled"]=True
-    _aura_save(); await q.edit_message_text("Report reviewed. AURA restrictions updated.")
+async def aura_cheat_report(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    reporter = update.effective_user
+    if not msg or msg.text != "ثبت خایمالی" or not msg.reply_to_message:
+        return
+    if not chat or chat.type not in ("group", "supergroup") or not _ag(chat.id).get("enabled"):
+        return
+    scoring_message = msg.reply_to_message
+    if not scoring_message.from_user or scoring_message.from_user.is_bot or not scoring_message.reply_to_message:
+        return await msg.reply_text("Reply directly to a valid AURA scoring message.")
+    scoring_phrase = _norm(scoring_message.text or "")
+    if scoring_phrase not in AURA_POSITIVE and scoring_phrase not in AURA_NEGATIVE:
+        return await msg.reply_text("The replied-to message is not an AURA scoring phrase.")
+    if f"{chat.id}:{scoring_message.message_id}" not in AURA.get("scoring_actions", []):
+        return await msg.reply_text("That message was not processed as a valid AURA scoring action.")
+    target = scoring_message.from_user
+    if target.id == reporter.id:
+        return await msg.reply_text("You cannot report your own scoring message.")
+    target_profile = _ap(chat.id, target.id)
+    if not target_profile.get("joined"):
+        return await msg.reply_text("The author of that scoring message is not an AURA player.")
+    reporter_is_exempt = await _aura_owner(update) or await _aura_group_owner(update, context)
+    if not reporter_is_exempt and reporter.id in AURA["snitch_used"]:
+        return await msg.reply_text("You have already used your one-time report.")
+    if not reporter_is_exempt:
+        AURA["snitch_used"].append(reporter.id)
+    target_profile["cheat_until"] = time.time() + 86400
+    _aura_save()
+    await msg.reply_text("24-hour message-scoring restriction applied to the author of that scoring message.")
+
 async def aura_history(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat=update.effective_chat; user=update.effective_user
     if not chat or chat.type not in ("group","supergroup"): return
@@ -2578,33 +2820,34 @@ async def aura_history(update:Update,context:ContextTypes.DEFAULT_TYPE):
     lines=["YOUR AURA HISTORY"]+[f"{x['amount']:+} — {x['reason']}" for x in reversed(entries)]
     await update.effective_message.reply_text("\n".join(lines))
 def register_aura_handlers(app):
-    # These handlers are registered before the existing catch-all reply handler.
-    app.add_handler(CommandHandler("aura_start",aura_start), group=-1)
-    app.add_handler(CommandHandler("aura_help",aura_help), group=-1)
-    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS,aura_invite_reward), group=-1)
-    app.add_handler(CommandHandler("aura_stop",aura_stop), group=-1)
-    app.add_handler(CommandHandler("aura_join",aura_join), group=-1)
-    app.add_handler(CallbackQueryHandler(aura_join_callback,pattern=r"^ajoin:"), group=-1)
-    app.add_handler(CommandHandler("aura",aura_score_cmd), group=-1)
-    app.add_handler(CommandHandler("aura_profile",aura_profile), group=-1)
-    app.add_handler(CommandHandler("aura_top",aura_top), group=-1)
-    app.add_handler(CommandHandler("aura_quiz",aura_quiz), group=-1)
-    app.add_handler(CommandHandler("aura_fight",aura_fight), group=-1)
-    app.add_handler(CommandHandler("aura_snitch",aura_snitch), group=-1)
-    app.add_handler(CommandHandler("aura_history",aura_history), group=-1)
-    # Short English aliases shown in Telegram's slash-command menu.
-    app.add_handler(CommandHandler("guide",aura_help), group=-1)
-    app.add_handler(CommandHandler("join",aura_join), group=-1)
-    app.add_handler(CommandHandler("quiz",aura_quiz), group=-1)
-    app.add_handler(CommandHandler("fight",aura_fight), group=-1)
-    app.add_handler(CommandHandler("profile",aura_profile), group=-1)
-    app.add_handler(CommandHandler("top",aura_top), group=-1)
-    app.add_handler(CommandHandler("history",aura_history), group=-1)
-    app.add_handler(CallbackQueryHandler(aura_quiz_callback,pattern=r"^aquiz:"), group=-1)
-    app.add_handler(CallbackQueryHandler(aura_fight_callback,pattern=r"^afight:"), group=-1)
-    app.add_handler(CallbackQueryHandler(aura_snitch_callback,pattern=r"^asnitch:"), group=-1)
-    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"(?i)^[+-]Aura\d+$") & filters.REPLY,aura_owner_score), group=-1)
-    app.add_handler(MessageHandler(filters.TEXT & filters.REPLY,aura_score_phrase), group=-1)
+    # AURA commands are group-only and have one canonical spelling each.
+    app.add_handler(CommandHandler("aura_start", aura_start), group=-1)
+    app.add_handler(CommandHandler("aura_stop", aura_stop), group=-1)
+    app.add_handler(CommandHandler("guide", aura_help), group=-1)
+    app.add_handler(CommandHandler("join", aura_join), group=-1)
+    app.add_handler(CommandHandler("aura", aura_score_cmd), group=-1)
+    app.add_handler(CommandHandler("profile", aura_profile), group=-1)
+    app.add_handler(CommandHandler("top", aura_top), group=-1)
+    app.add_handler(CommandHandler("quiz", aura_quiz), group=-1)
+    app.add_handler(CommandHandler("fight", aura_fight), group=-1)
+    app.add_handler(CommandHandler("history", aura_history), group=-1)
+    app.add_handler(CallbackQueryHandler(aura_quiz_callback, pattern=r"^aquiz:"), group=-1)
+    app.add_handler(CallbackQueryHandler(aura_fight_callback, pattern=r"^afight:"), group=-1)
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex(r"^ثبت خایمالی$") & filters.REPLY,
+        aura_cheat_report
+    ), group=-1)
+    app.add_handler(MessageHandler(
+        filters.StatusUpdate.NEW_CHAT_MEMBERS, aura_invite_reward
+    ), group=-1)
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex(r"(?i)^[+-]Aura\\d+$") & filters.REPLY,
+        aura_owner_score
+    ), group=-1)
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.REPLY, aura_score_phrase
+    ), group=-1)
+
 # ===================== END AURA GAME ADD-ON =====================
 
 
