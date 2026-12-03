@@ -625,18 +625,23 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
             stroke_width=max(1, font_size // 12), stroke_fill=(0, 0, 0)
         )
 
-        # Two identical frames keep the picture visually still while making
-        # it a proper animation container that Telegram can treat as a GIF.
+        # Create two genuinely different GIF frames so Telegram does not
+        # collapse the file into a static image. Only one corner pixel changes,
+        # which is imperceptible at normal viewing size.
         gif_bytes = io.BytesIO()
-        still_frame = image.copy()
-        image.save(
+        frame_one = image.copy()
+        frame_two = image.copy()
+        frame_one.putpixel((0, 0), (0, 0, 0))
+        frame_two.putpixel((0, 0), (255, 255, 255))
+        frame_one.save(
             gif_bytes,
             format="GIF",
             save_all=True,
-            append_images=[still_frame],
-            duration=1000,
+            append_images=[frame_two],
+            duration=[500, 500],
             loop=0,
             optimize=False,
+            disposal=2,
         )
         gif_bytes.seek(0)
         gif_bytes.name = "TheVoughtbot.gif"
