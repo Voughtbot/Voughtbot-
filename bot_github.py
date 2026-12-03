@@ -9,6 +9,8 @@ import time
 import shutil
 import re
 import unicodedata
+import io
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 # Persistent storage:
@@ -560,9 +562,92 @@ def save_members(members):
 members = load_members()
 
 
+def _photo_to_gif_font(size):
+    for font_path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    ):
+        try:
+            return ImageFont.truetype(font_path, size=size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Convert a replied-to still image into a one-frame GIF with a small bot watermark."""
+    msg = update.message
+    if not msg or not msg.reply_to_message:
+        await msg.reply_text("برای تبدیل، روی یک عکس ریپلای کن و بنویس: عکس به گیف")
+        return
+
+    source = msg.reply_to_message
+    file_id = None
+    if source.photo:
+        file_id = source.photo[-1].file_id
+    elif source.document and (source.document.mime_type or "").startswith("image/"):
+        file_id = source.document.file_id
+
+    if not file_id:
+        await msg.reply_text("پیامِ ریپلای‌شده باید شامل عکس باشد.")
+        return
+
+    status = await msg.reply_text("در حال تبدیل عکس به GIF...")
+    try:
+        telegram_file = await context.bot.get_file(file_id)
+        source_bytes = io.BytesIO()
+        await telegram_file.download_to_memory(out=source_bytes)
+        source_bytes.seek(0)
+
+        with Image.open(source_bytes) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+
+        draw = ImageDraw.Draw(image)
+        watermark = "@TheVoughtbot"
+        font_size = max(12, min(image.size) // 35)
+        font = _photo_to_gif_font(font_size)
+        bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=1)
+        text_width = bbox[2] - bbox[0]
+        text_height = bbox[3] - bbox[1]
+        margin = max(6, font_size // 2)
+        x = max(margin, image.width - text_width - margin)
+        y = max(margin, image.height - text_height - margin)
+        draw.text(
+            (x, y), watermark, font=font, fill=(255, 255, 255),
+            stroke_width=max(1, font_size // 12), stroke_fill=(0, 0, 0)
+        )
+
+        gif_bytes = io.BytesIO()
+        image.save(gif_bytes, format="GIF", save_all=False, optimize=False)
+        gif_bytes.seek(0)
+        gif_bytes.name = "TheVoughtbot.gif"
+        await context.bot.send_animation(
+            chat_id=msg.chat_id,
+            animation=gif_bytes,
+            reply_to_message_id=msg.message_id,
+        )
+        await status.delete()
+    except Exception as exc:
+        print(f"Photo-to-GIF conversion failed: {exc}")
+        try:
+            await status.edit_text("تبدیل عکس ناموفق بود. ممکن است حجم یا فرمت عکس مناسب نباشد.")
+        except Exception:
+            pass
+
+
 async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if update.message is None:
+        return
+
+    # Convert a replied-to still image into a one-frame GIF.
+    conversion_text = (update.message.text or "").strip().casefold()
+    conversion_commands = {
+        "عکس به گیف", "تبدیل عکس به گیف", "عکس به gif", "photo to gif",
+        "image to gif", "convert photo to gif", "convert image to gif",
+    }
+    if conversion_text in conversion_commands:
+        await _handle_photo_to_gif(update, context)
         return
 
     # Group slash commands are handled by their dedicated handlers only.

@@ -1,1 +1,2 @@
 python-telegram-bot[job-queue]
+Pillow>=10.0.0
