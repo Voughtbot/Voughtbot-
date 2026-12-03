@@ -592,7 +592,15 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
         await msg.reply_text("پیامِ ریپلای‌شده باید شامل عکس باشد.")
         return
 
-    status = await msg.reply_text("در حال تبدیل عکس به GIF...")
+    command_text = (msg.text or "").strip()
+    is_persian = any("\u0600" <= char <= "\u06ff" for char in command_text)
+    status_text = "در حال تبدیل عکس به GIF..." if is_persian else "Converting photo to GIF..."
+    error_text = (
+        "تبدیل عکس ناموفق بود. ممکن است حجم یا فرمت عکس مناسب نباشد."
+        if is_persian else
+        "Photo conversion failed. The image may be too large or use an unsupported format."
+    )
+    status = await msg.reply_text(status_text)
     try:
         telegram_file = await context.bot.get_file(file_id)
         source_bytes = io.BytesIO()
@@ -617,8 +625,19 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
             stroke_width=max(1, font_size // 12), stroke_fill=(0, 0, 0)
         )
 
+        # Two identical frames keep the picture visually still while making
+        # it a proper animation container that Telegram can treat as a GIF.
         gif_bytes = io.BytesIO()
-        image.save(gif_bytes, format="GIF", save_all=False, optimize=False)
+        still_frame = image.copy()
+        image.save(
+            gif_bytes,
+            format="GIF",
+            save_all=True,
+            append_images=[still_frame],
+            duration=1000,
+            loop=0,
+            optimize=False,
+        )
         gif_bytes.seek(0)
         gif_bytes.name = "TheVoughtbot.gif"
         await context.bot.send_animation(
@@ -630,7 +649,7 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
     except Exception as exc:
         print(f"Photo-to-GIF conversion failed: {exc}")
         try:
-            await status.edit_text("تبدیل عکس ناموفق بود. ممکن است حجم یا فرمت عکس مناسب نباشد.")
+            await status.edit_text(error_text)
         except Exception:
             pass
 
