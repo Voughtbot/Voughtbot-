@@ -2950,7 +2950,7 @@ def register_aura_handlers(app):
         filters.StatusUpdate.NEW_CHAT_MEMBERS, aura_invite_reward
     ), group=-1)
     app.add_handler(MessageHandler(
-        filters.TEXT & filters.Regex(r"(?i)^[+-]Aura\\d+$") & filters.REPLY,
+        filters.TEXT & filters.Regex(r"(?i)^[+-]Aura\d+$") & filters.REPLY,
         aura_owner_score
     ), group=-1)
     app.add_handler(MessageHandler(
