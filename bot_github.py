@@ -443,7 +443,8 @@ DEFAULT_SCHEDULE_SETTINGS = {
     "tag": {"mode": "time", "interval_minutes": 382, "message_threshold": 600},
     "normal": {"mode": "time", "interval_minutes": 300, "message_threshold": 700},
     "counters": {},
-    "last_runs": {}
+    "last_runs": {},
+    "rotation": {}
 }
 
 
@@ -460,7 +461,7 @@ def load_schedule_settings():
     for key in ("tag", "normal"):
         if isinstance(saved.get(key), dict):
             settings[key].update(saved[key])
-    for key in ("counters", "last_runs"):
+    for key in ("counters", "last_runs", "rotation"):
         if isinstance(saved.get(key), dict):
             settings[key] = saved[key]
     return settings
@@ -608,31 +609,50 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
         source_bytes.seek(0)
 
         with Image.open(source_bytes) as opened:
+            # Telegram's photo variant may already be compressed; if the user
+            # sends the picture as a document, this keeps its original pixels.
             image = ImageOps.exif_transpose(opened).convert("RGB")
 
-        draw = ImageDraw.Draw(image)
         watermark = "@TheVoughtbot"
-        font_size = max(12, min(image.size) // 35)
+        font_size = max(18, min(64, min(image.size) // 28))
         font = _photo_to_gif_font(font_size)
-        bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=1)
+        overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=max(2, font_size // 14))
         text_width = bbox[2] - bbox[0]
         text_height = bbox[3] - bbox[1]
-        margin = max(6, font_size // 2)
+        margin = max(10, font_size // 2)
         x = max(margin, image.width - text_width - margin)
         y = max(margin, image.height - text_height - margin)
-        draw.text(
-            (x, y), watermark, font=font, fill=(255, 255, 255),
-            stroke_width=max(1, font_size // 12), stroke_fill=(0, 0, 0)
+        pad_x = max(8, font_size // 3)
+        pad_y = max(5, font_size // 5)
+        draw.rounded_rectangle(
+            (x - pad_x, y - pad_y, x + text_width + pad_x, y + text_height + pad_y),
+            radius=max(5, font_size // 5),
+            fill=(0, 0, 0, 150)
         )
+        draw.text(
+            (x, y), watermark, font=font, fill=(255, 255, 255, 255),
+            stroke_width=max(2, font_size // 14), stroke_fill=(0, 0, 0, 255)
+        )
+        image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
-        # Create two genuinely different GIF frames so Telegram does not
-        # collapse the file into a static image. Only one corner pixel changes,
-        # which is imperceptible at normal viewing size.
+        # GIF supports up to 256 colors. Build one shared adaptive palette
+        # with dithering to preserve gradients and details as well as possible.
+        palette_frame = image.quantize(
+            colors=256,
+            method=Image.Quantize.MEDIANCUT,
+            dither=Image.Dither.FLOYDSTEINBERG
+        )
+        frame_one = palette_frame.copy()
+        frame_two = palette_frame.copy()
+        # A single imperceptible pixel difference keeps Telegram treating this
+        # as an animation while the picture remains visually still.
+        first_index = int(frame_one.getpixel((0, 0)))
+        frame_one.putpixel((0, 0), 0 if first_index != 0 else 1)
+        frame_two.putpixel((0, 0), 1 if first_index != 0 else 0)
+
         gif_bytes = io.BytesIO()
-        frame_one = image.copy()
-        frame_two = image.copy()
-        frame_one.putpixel((0, 0), (0, 0, 0))
-        frame_two.putpixel((0, 0), (255, 255, 255))
         frame_one.save(
             gif_bytes,
             format="GIF",
@@ -2172,10 +2192,30 @@ def save_scheduled_messages():
 scheduled_messages = load_scheduled_messages()
 
 
+def _scheduled_item_for_group(target, group_id, items):
+    """Return the next item in a persistent per-group, per-list rotation."""
+    if not items:
+        return None
+    rotation = schedule_settings.setdefault("rotation", {})
+    group_rotation = rotation.setdefault(str(group_id), {"tag": 0, "normal": 0})
+    index = int(group_rotation.get(target, 0)) % len(items)
+    return index, items[index]
+
+
+def _advance_scheduled_item(target, group_id, index, item_count):
+    """Advance only after a successful send; wrap to the first item at the end."""
+    if item_count <= 0:
+        return
+    rotation = schedule_settings.setdefault("rotation", {})
+    group_rotation = rotation.setdefault(str(group_id), {"tag": 0, "normal": 0})
+    group_rotation[target] = (int(index) + 1) % item_count
+    save_schedule_settings()
+
+
 async def send_tag_to_group(context: ContextTypes.DEFAULT_TYPE, chat_id):
     members = group_members.get(str(chat_id), {})
-    if not members:
-        return
+    if not members or not two_hour_messages:
+        return False
 
     eligible_members = []
     for user_id, user in members.items():
@@ -2192,11 +2232,13 @@ async def send_tag_to_group(context: ContextTypes.DEFAULT_TYPE, chat_id):
             print(f"Could not check member {user_id} in {chat_id}: {e}")
 
     if not eligible_members:
-        return
+        return False
 
+    next_item = _scheduled_item_for_group("tag", chat_id, two_hour_messages)
+    if next_item is None:
+        return False
+    item_index, selected_text = next_item
     selected_user = random.choice(eligible_members)
-    tag_messages = two_hour_messages
-    selected_text = random.choice(tag_messages) if tag_messages else ""
     mention = (
         f'<a href="tg://user?id={selected_user.id}">'
         f'{selected_user.first_name or "User"}</a>'
@@ -2208,25 +2250,36 @@ async def send_tag_to_group(context: ContextTypes.DEFAULT_TYPE, chat_id):
             caption=mention,
             parse_mode="HTML"
         )
+    elif isinstance(selected_text, str) and selected_text.startswith("CgAC"):
+        await context.bot.send_animation(
+            chat_id=int(chat_id),
+            animation=selected_text,
+            caption=mention,
+            parse_mode="HTML"
+        )
     else:
         await context.bot.send_message(
             chat_id=int(chat_id),
             text=f"{mention} {selected_text}",
             parse_mode="HTML"
         )
+    _advance_scheduled_item("tag", chat_id, item_index, len(two_hour_messages))
+    return True
 
 
 async def send_normal_to_group(context: ContextTypes.DEFAULT_TYPE, chat_id):
-    choices = scheduled_messages
-    if not choices:
-        return
-    selected = random.choice(choices)
+    next_item = _scheduled_item_for_group("normal", chat_id, scheduled_messages)
+    if next_item is None:
+        return False
+    item_index, selected = next_item
     if isinstance(selected, dict) and selected.get("type") == "animation":
         await context.bot.send_animation(chat_id=int(chat_id), animation=selected["value"])
     elif isinstance(selected, str) and selected.startswith("CgAC"):
         await context.bot.send_animation(chat_id=int(chat_id), animation=selected)
     else:
         await context.bot.send_message(chat_id=int(chat_id), text=str(selected))
+    _advance_scheduled_item("normal", chat_id, item_index, len(scheduled_messages))
+    return True
 
 
 async def scheduled_actions_tick(context: ContextTypes.DEFAULT_TYPE):
@@ -2394,7 +2447,7 @@ def _ap(chat_id, user_id):
         "suspended_until": 0, "suspicious": False, "positive": {},
         "negative": {}, "negative_targets": {}, "owner_add": {},
         "owner_sub": {}, "quiz_last": 0, "asked": [], "expired": [],
-        "pending_question": None, "cheat_until": 0,
+        "pending_question": None, "cheat_until": 0, "farm_last": 0,
     })
 def _arank(score):
     for name,threshold in AURA_RANKS:
@@ -2430,12 +2483,14 @@ async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
         "/quiz — Request another quiz (once every 24 hours)\\n"
         "/fight [stake] — Create a battle challenge\\n"
         "/history — View your recent score history\\n"
+        "/farm — Daily AURA farming (once every 24 hours; -10 to +60)\\n"
         "/guide — Show this guide\\n"
         "/aura_start and /aura_stop — Group owner only\\n\\n"
         "JOINING & QUIZZES\\n"
         "Use /join in the group. Registration is one-time. You receive one initial question. "
         "Each question can be answered only once; it expires after 2 minutes. An unanswered question costs 100 AURA. "
-        "There are 9 available questions. /quiz can be used once every 24 hours.\\n\\n"
+        "There are 9 available questions. /quiz can be used once every 24 hours.\\n"
+        "After the quiz questions are exhausted, use /farm once every 24 hours for a random result from -10 to +60 AURA.\\n\\n"
         "MESSAGE SCORING\\n"
         "Reply to a player's message with exactly one phrase: "
         "RIGHT (+2), WELL DONE (+3), EXCELLENT (+2), MASTERPIECE GIF (+5), "
@@ -2482,6 +2537,7 @@ async def aura_publish_commands(app):
         BotCommand("quiz", "Take an AURA quiz"),
         BotCommand("fight", "Challenge a player"),
         BotCommand("history", "View score history"),
+        BotCommand("farm", "Daily AURA farming"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
@@ -2922,6 +2978,39 @@ async def aura_cheat_report(update:Update,context:ContextTypes.DEFAULT_TYPE):
     _aura_save()
     await msg.reply_text("24-hour message-scoring restriction applied to the author of that scoring message.")
 
+async def aura_farm(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup") or not user or not msg:
+        return
+    if not _ag(chat.id).get("enabled"):
+        return await msg.reply_text("AURA is not active here.")
+    p = _ap(chat.id, user.id)
+    if not p.get("joined"):
+        return await msg.reply_text("Join AURA first with /join.")
+    now = time.time()
+    last_farm = float(p.get("farm_last", 0) or 0)
+    remaining = 86400 - (now - last_farm)
+    if remaining > 0:
+        hours = int(remaining // 3600)
+        minutes = int((remaining % 3600) // 60)
+        return await msg.reply_text(
+            f"You have already farmed today. Try again in {hours}h {minutes}m."
+        )
+    amount = random.randint(-10, 60)
+    p["farm_last"] = now
+    p["score"] = int(p.get("score", 0)) + amount
+    p.setdefault("history", []).append({
+        "time": now, "amount": amount, "reason": "daily AURA farming"
+    })
+    _aura_save()
+    await msg.reply_text(
+        f"DAILY AURA FARMING\\nToday's AURA: {amount:+}\\n"
+        f"Your current score: {p['score']} AURA"
+    )
+
+
 async def aura_history(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat=update.effective_chat; user=update.effective_user
     if not chat or chat.type not in ("group","supergroup"): return
@@ -2940,6 +3029,7 @@ def register_aura_handlers(app):
     app.add_handler(CommandHandler("quiz", aura_quiz), group=-1)
     app.add_handler(CommandHandler("fight", aura_fight), group=-1)
     app.add_handler(CommandHandler("history", aura_history), group=-1)
+    app.add_handler(CommandHandler("farm", aura_farm), group=-1)
     app.add_handler(CallbackQueryHandler(aura_quiz_callback, pattern=r"^aquiz:"), group=-1)
     app.add_handler(CallbackQueryHandler(aura_fight_callback, pattern=r"^afight:"), group=-1)
     app.add_handler(MessageHandler(
