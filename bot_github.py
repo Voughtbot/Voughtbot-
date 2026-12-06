@@ -10,6 +10,8 @@ import shutil
 import re
 import unicodedata
 import io
+import subprocess
+import tempfile
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
@@ -577,10 +579,11 @@ def _photo_to_gif_font(size):
 
 
 async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Convert a replied-to still image into a one-frame GIF with a small bot watermark."""
+    """Turn a still image into a high-quality, silent MP4 animation for Telegram GIFs."""
     msg = update.message
     if not msg or not msg.reply_to_message:
-        await msg.reply_text("برای تبدیل، روی یک عکس ریپلای کن و بنویس: عکس به گیف")
+        if msg:
+            await msg.reply_text("برای تبدیل، روی یک عکس ریپلای کن و بنویس: عکس به گیف")
         return
 
     source = msg.reply_to_message
@@ -604,91 +607,70 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
     )
     status = await msg.reply_text(status_text)
     try:
+        # imageio-ffmpeg ships a portable FFmpeg binary, avoiding a system-level
+        # FFmpeg installation on the hosting service.
+        import imageio_ffmpeg
+
         telegram_file = await context.bot.get_file(file_id)
         source_bytes = io.BytesIO()
         await telegram_file.download_to_memory(out=source_bytes)
         source_bytes.seek(0)
 
         with Image.open(source_bytes) as opened:
-            # Telegram's photo variant may already be compressed; if the user
-            # sends the picture as a document, this keeps its original pixels.
             image = ImageOps.exif_transpose(opened).convert("RGB")
 
+        # Add a clean watermark: no filled rectangle, just readable white text
+        # with a fine dark outline, positioned like the user's reference image.
         watermark = "@TheVoughtbot"
-        # Larger, bold watermark with a solid backing stays readable after GIF's
-        # 256-colour palette conversion and Telegram's animation processing.
-        font_size = max(24, min(96, min(image.size) // 20))
+        font_size = max(16, min(42, round(min(image.size) * 0.038)))
         font = _photo_to_gif_font(font_size)
-        overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=max(2, font_size // 14))
+        draw = ImageDraw.Draw(image)
+        stroke = max(1, round(font_size * 0.055))
+        bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=stroke)
         text_width = bbox[2] - bbox[0]
         text_height = bbox[3] - bbox[1]
-        margin = max(10, font_size // 2)
-        x = max(margin, image.width - text_width - margin)
-        y = max(margin, image.height - text_height - margin)
-        pad_x = max(8, font_size // 3)
-        pad_y = max(5, font_size // 5)
-        draw.rounded_rectangle(
-            (x - pad_x, y - pad_y, x + text_width + pad_x, y + text_height + pad_y),
-            radius=max(5, font_size // 5),
-            fill=(0, 0, 0, 225)
-        )
+        margin = max(8, round(font_size * 0.35))
+        # Fit the watermark even on narrow or low-resolution images.
+        if text_width + 2 * margin > image.width:
+            fitted_size = max(10, int(font_size * (image.width - 2 * margin) / max(1, text_width)))
+            font = _photo_to_gif_font(fitted_size)
+            stroke = max(1, round(fitted_size * 0.055))
+            bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=stroke)
+            text_width = bbox[2] - bbox[0]
+            text_height = bbox[3] - bbox[1]
+        x = max(0, image.width - text_width - margin)
+        y = max(0, image.height - text_height - margin)
         draw.text(
-            (x, y), watermark, font=font, fill=(255, 255, 255, 255),
-            stroke_width=max(2, font_size // 14), stroke_fill=(0, 0, 0, 255)
+            (x - bbox[0], y - bbox[1]), watermark, font=font,
+            fill=(255, 255, 255), stroke_width=stroke, stroke_fill=(20, 20, 20)
         )
-        image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
-        # GIF is limited to 256 colours. Disable dithering: it creates visible
-        # speckling around fine detail and text after Telegram re-encodes it.
-        palette_frame = image.quantize(
-            colors=256,
-            method=Image.Quantize.MEDIANCUT,
-            dither=Image.Dither.NONE
-        )
-        # Keep two identical frames so Telegram treats the file as an animation;
-        # do not alter a corner pixel (that creates a visible colour artifact).
-        frame_one = palette_frame.copy()
-        frame_two = palette_frame.copy()
-        # Pillow merges perfectly identical frames into a still image. Change
-        # one corner pixel to the closest available palette colour so the GIF
-        # remains a two-frame animation without the obvious black/white dot.
-        palette = frame_two.getpalette()
-        original_index = int(frame_two.getpixel((0, 0)))
-        original_rgb = palette[original_index * 3: original_index * 3 + 3]
-        nearest_index = None
-        nearest_distance = None
-        for candidate in range(256):
-            if candidate == original_index:
-                continue
-            rgb = palette[candidate * 3: candidate * 3 + 3]
-            if len(rgb) != 3:
-                continue
-            distance = sum((int(a) - int(b)) ** 2 for a, b in zip(original_rgb, rgb))
-            if distance and (nearest_distance is None or distance < nearest_distance):
-                nearest_index, nearest_distance = candidate, distance
-        if nearest_index is None:
-            nearest_index = (original_index + 1) % 256
-        frame_two.putpixel((0, 0), nearest_index)
+        with tempfile.TemporaryDirectory(prefix="voughtbot_gif_") as temp_dir:
+            image_path = os.path.join(temp_dir, "source.png")
+            video_path = os.path.join(temp_dir, "TheVoughtbot.mp4")
+            image.save(image_path, format="PNG", optimize=True)
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            command = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-i", image_path,
+                "-t", "1.2", "-r", "30", "-an",
+                "-vf", "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                video_path,
+            ]
+            subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with open(video_path, "rb") as video_file:
+                animation = io.BytesIO(video_file.read())
 
-        gif_bytes = io.BytesIO()
-        frame_one.save(
-            gif_bytes,
-            format="GIF",
-            save_all=True,
-            append_images=[frame_two],
-            duration=[700, 700],
-            loop=0,
-            optimize=False,
-            disposal=1,
-        )
-        gif_bytes.seek(0)
-        gif_bytes.name = "TheVoughtbot.gif"
+        animation.seek(0)
+        animation.name = "TheVoughtbot.mp4"
         await context.bot.send_animation(
             chat_id=msg.chat_id,
-            animation=gif_bytes,
+            animation=animation,
             reply_to_message_id=msg.message_id,
+            read_timeout=120,
+            write_timeout=120,
         )
         await status.delete()
     except Exception as exc:
