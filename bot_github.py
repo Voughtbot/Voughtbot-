@@ -565,8 +565,9 @@ members = load_members()
 
 def _photo_to_gif_font(size):
     for font_path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
     ):
         try:
             return ImageFont.truetype(font_path, size=size)
@@ -614,7 +615,9 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
             image = ImageOps.exif_transpose(opened).convert("RGB")
 
         watermark = "@TheVoughtbot"
-        font_size = max(18, min(64, min(image.size) // 28))
+        # Larger, bold watermark with a solid backing stays readable after GIF's
+        # 256-colour palette conversion and Telegram's animation processing.
+        font_size = max(24, min(96, min(image.size) // 20))
         font = _photo_to_gif_font(font_size)
         overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
@@ -629,7 +632,7 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
         draw.rounded_rectangle(
             (x - pad_x, y - pad_y, x + text_width + pad_x, y + text_height + pad_y),
             radius=max(5, font_size // 5),
-            fill=(0, 0, 0, 150)
+            fill=(0, 0, 0, 225)
         )
         draw.text(
             (x, y), watermark, font=font, fill=(255, 255, 255, 255),
@@ -637,20 +640,37 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
-        # GIF supports up to 256 colors. Build one shared adaptive palette
-        # with dithering to preserve gradients and details as well as possible.
+        # GIF is limited to 256 colours. Disable dithering: it creates visible
+        # speckling around fine detail and text after Telegram re-encodes it.
         palette_frame = image.quantize(
             colors=256,
             method=Image.Quantize.MEDIANCUT,
-            dither=Image.Dither.FLOYDSTEINBERG
+            dither=Image.Dither.NONE
         )
+        # Keep two identical frames so Telegram treats the file as an animation;
+        # do not alter a corner pixel (that creates a visible colour artifact).
         frame_one = palette_frame.copy()
         frame_two = palette_frame.copy()
-        # A single imperceptible pixel difference keeps Telegram treating this
-        # as an animation while the picture remains visually still.
-        first_index = int(frame_one.getpixel((0, 0)))
-        frame_one.putpixel((0, 0), 0 if first_index != 0 else 1)
-        frame_two.putpixel((0, 0), 1 if first_index != 0 else 0)
+        # Pillow merges perfectly identical frames into a still image. Change
+        # one corner pixel to the closest available palette colour so the GIF
+        # remains a two-frame animation without the obvious black/white dot.
+        palette = frame_two.getpalette()
+        original_index = int(frame_two.getpixel((0, 0)))
+        original_rgb = palette[original_index * 3: original_index * 3 + 3]
+        nearest_index = None
+        nearest_distance = None
+        for candidate in range(256):
+            if candidate == original_index:
+                continue
+            rgb = palette[candidate * 3: candidate * 3 + 3]
+            if len(rgb) != 3:
+                continue
+            distance = sum((int(a) - int(b)) ** 2 for a, b in zip(original_rgb, rgb))
+            if distance and (nearest_distance is None or distance < nearest_distance):
+                nearest_index, nearest_distance = candidate, distance
+        if nearest_index is None:
+            nearest_index = (original_index + 1) % 256
+        frame_two.putpixel((0, 0), nearest_index)
 
         gif_bytes = io.BytesIO()
         frame_one.save(
@@ -658,10 +678,10 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
             format="GIF",
             save_all=True,
             append_images=[frame_two],
-            duration=[500, 500],
+            duration=[700, 700],
             loop=0,
             optimize=False,
-            disposal=2,
+            disposal=1,
         )
         gif_bytes.seek(0)
         gif_bytes.name = "TheVoughtbot.gif"
@@ -2363,7 +2383,7 @@ async def two_hour_random_mention(context: ContextTypes.DEFAULT_TYPE):
 
 # ======================= AURA GAME (add-on; existing features retained) =======================
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
-from telegram.ext import CommandHandler, CallbackQueryHandler
+from telegram.ext import CommandHandler, CallbackQueryHandler, ChatMemberHandler
 from datetime import datetime, timezone
 
 AURA_FILE = persistent_file("aura_data.json")
@@ -2397,6 +2417,7 @@ def _aura_empty_state():
         "snitch_used": [],
         "reports": {},
         "invites_awarded": [],
+        "invite_watch": {},
     }
 
 def _aura_load():
@@ -2417,6 +2438,7 @@ def _aura_load():
     state.setdefault("snitch_used", [])
     state.setdefault("reports", {})
     state.setdefault("invites_awarded", [])
+    state.setdefault("invite_watch", {})
     return state
 
 AURA = _aura_load()
@@ -2574,18 +2596,78 @@ async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
     inviter_player=_ap(chat.id,inviter.id)
     if not inviter_player.get("joined") or inviter_player.get("suspicious") or _aura_active(inviter_player):
         return
-    awarded=False
+    awarded=0
+    now=time.time()
     for added in msg.new_chat_members:
         if not added or added.is_bot or added.id==inviter.id:
             continue
         key=f"{chat.id}:{added.id}"
         if key in AURA["invites_awarded"]:
             continue
+        # Award immediately; the 48-hour period is only a retention check.
+        applied=await _aura_apply_score(context,chat.id,inviter.id,100,f"Invited real user {added.id}",None)
+        if not applied:
+            continue
         AURA["invites_awarded"].append(key)
-        await _aura_apply_score(context,chat.id,inviter.id,100,f"Invited real user {added.id}",None)
-        awarded=True
+        AURA["invite_watch"][key]={
+            "chat_id":int(chat.id), "member_id":int(added.id),
+            "inviter_id":int(inviter.id), "joined_at":now,
+            "penalty_applied":False,
+        }
+        awarded+=1
     if awarded:
-        await msg.reply_text("+100 AURA for inviting a real user.")
+        _aura_save()
+        await msg.reply_text(f"+{100 * awarded} AURA awarded immediately for inviting {awarded} real user(s). Stay for 48 hours to keep the reward.")
+
+
+async def aura_invite_departure(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    """Apply -200 only when the invited member leaves themselves or is banned by their inviter within 48h."""
+    event=update.chat_member
+    if not event:
+        return
+    chat_id=event.chat.id
+    old_status=event.old_chat_member.status
+    new_status=event.new_chat_member.status
+    if new_status not in ("left", "kicked") or old_status in ("left", "kicked"):
+        return
+    member_id=event.new_chat_member.user.id
+    key=f"{chat_id}:{member_id}"
+    watch=AURA.get("invite_watch",{}).get(key)
+    if not watch or watch.get("penalty_applied"):
+        return
+    now=time.time()
+    if now-float(watch.get("joined_at",0)) >= 48*60*60:
+        AURA["invite_watch"].pop(key,None)
+        _aura_save()
+        return
+
+    actor_id=event.from_user.id if event.from_user else None
+    inviter_id=int(watch.get("inviter_id",0))
+    # A voluntary leave is attributed to the member; a kick by the inviter
+    # is attributed to the inviter. Any other admin/owner action is exempt.
+    self_left=(actor_id == member_id and new_status == "left")
+    inviter_banned=(actor_id == inviter_id and inviter_id != member_id and new_status == "kicked")
+    AURA["invite_watch"].pop(key,None)
+    if self_left or inviter_banned:
+        inviter=_ap(chat_id,inviter_id)
+        inviter["score"]=int(inviter.get("score",0))-200
+        inviter.setdefault("history",[]).append({
+            "time":now,"amount":-200,
+            "reason":f"Invited user {member_id} left/was banned by inviter within 48 hours",
+            "actor":actor_id,
+        })
+        _aura_save()
+        try:
+            await context.bot.send_message(
+                chat_id,
+                f"-200 AURA penalty: the invited member left or was banned by their inviter within 48 hours."
+            )
+        except Exception:
+            pass
+    else:
+        # Removal by the group owner or another admin is not the inviter's fault.
+        _aura_save()
+
 async def aura_stop(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat or update.effective_chat.type not in ("group", "supergroup"):
         return
@@ -3039,6 +3121,9 @@ def register_aura_handlers(app):
     app.add_handler(MessageHandler(
         filters.StatusUpdate.NEW_CHAT_MEMBERS, aura_invite_reward
     ), group=-1)
+    app.add_handler(ChatMemberHandler(
+        aura_invite_departure, ChatMemberHandler.CHAT_MEMBER
+    ), group=-1)
     app.add_handler(MessageHandler(
         filters.TEXT & filters.Regex(r"(?i)^[+-]Aura\d+$") & filters.REPLY,
         aura_owner_score
@@ -3085,7 +3170,7 @@ def main():
         job_kwargs={"misfire_grace_time": None}
     )
     print("Bot started...")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
