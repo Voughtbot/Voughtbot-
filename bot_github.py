@@ -2443,7 +2443,12 @@ else:
         _aura_save()
 
 def _ag(chat_id):
-    return AURA["groups"].setdefault(str(chat_id), {"enabled": False, "players": {}, "reviews": {}})
+    group = AURA["groups"].setdefault(
+        str(chat_id), {"enabled": False, "players": {}, "reviews": {}, "bets": {}}
+    )
+    # Added without changing the AURA reset version, so existing scores survive.
+    group.setdefault("bets", {})
+    return group
 def _ap(chat_id, user_id):
     g = _ag(chat_id)
     return g["players"].setdefault(str(user_id), {
@@ -2486,6 +2491,7 @@ async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
         "/top — View the full group leaderboard\\n"
         "/quiz — Request another quiz (once every 24 hours)\\n"
         "/fight [stake] — Create a battle challenge\\n"
+        "/bet [3|5|7] — Bet on consecutive fight wins\\n"
         "/history — View your recent score history\\n"
         "/farm — Daily AURA farming (once every 24 hours; -10 to +60)\\n"
         "/guide — Show this guide\\n"
@@ -2510,7 +2516,12 @@ async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
         "Both players must have at least the stake amount in AURA when creating/accepting a challenge. "
         "HOMELANDER and SOLDIER BOY may stake any amount; other ranks may stake up to 300. "
         "Only one player can accept. The challenge expires after 30 minutes. The winner receives the stake and the loser loses it. "
-        "Battle odds are determined internally and are not displayed.\\n\\n"
+        "Battle odds are determined internally and are not displayed.\\n"
+        "BET WITH VOUGHTBOT: Register with /bet 3, /bet 5 or /bet 7 before fighting. "
+        "The next completed fights count, whether you create or accept the challenge. "
+        "Any loss immediately fails the bet. Three wins pay +400 (loss: -600), "
+        "five wins pay +500 (loss: -500), and seven wins pay +1000 (loss: -300). "
+        "Only one active bet per player in each group. A bet ends when its target is reached or a fight is lost.\\n\\n"
         "INVITES & ANTI-CHEAT\\n"
         "A registered player can earn +100 AURA when they invite a real human to this group; each invited person counts once. "
         "To report a scoring-message violation, reply to the exact scoring message and send exactly «ثبت خایمالی». "
@@ -2540,6 +2551,7 @@ async def aura_publish_commands(app):
         BotCommand("top", "Group leaderboard"),
         BotCommand("quiz", "Take an AURA quiz"),
         BotCommand("fight", "Challenge a player"),
+        BotCommand("bet", "Bet on consecutive fight wins"),
         BotCommand("history", "View score history"),
         BotCommand("farm", "Daily AURA farming"),
         BotCommand("aura_start", "Start AURA (group owner)"),
@@ -2899,6 +2911,105 @@ async def aura_quiz_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
     await q.answer()
     await q.edit_message_text(f"Answer recorded: {'YES' if yes else 'NO'}\\n{points:+} AURA")
 
+AURA_BET_RULES = {
+    3: {"reward": 400, "penalty": 600},
+    5: {"reward": 500, "penalty": 500},
+    7: {"reward": 1000, "penalty": 300},
+}
+
+async def aura_bet(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    """Register or inspect a consecutive-win bet in the current group."""
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup") or not user or not msg:
+        return
+    if not _ag(chat.id).get("enabled"):
+        return await msg.reply_text("AURA is not active here.")
+    profile = _ap(chat.id, user.id)
+    if not profile.get("joined"):
+        return await msg.reply_text("Join AURA first with /join.")
+
+    bets = _ag(chat.id)["bets"]
+    user_key = str(user.id)
+    active = bets.get(user_key)
+
+    if not context.args:
+        if active:
+            return await msg.reply_text(
+                f"Your active bet: {active['target']} consecutive wins. "
+                f"Progress: {active.get('wins', 0)}/{active['target']}."
+            )
+        return await msg.reply_text(
+            "BET WITH VOUGHTBOT\\n"
+            "Choose your consecutive-win target:\\n"
+            "/bet 3 — win 3 in a row: +400 AURA; any loss: -600 AURA\\n"
+            "/bet 5 — win 5 in a row: +500 AURA; any loss: -500 AURA\\n"
+            "/bet 7 — win 7 in a row: +1000 AURA; any loss: -300 AURA\\n"
+            "The bet starts with your next completed fight. Any loss ends the bet and applies its penalty."
+        )
+
+    try:
+        target = int(context.args[0])
+    except (ValueError, TypeError):
+        target = 0
+    if target not in AURA_BET_RULES or len(context.args) != 1:
+        return await msg.reply_text("Choose one target: /bet 3, /bet 5, or /bet 7.")
+    if active:
+        return await msg.reply_text(
+            f"You already have an active bet ({active['target']} wins, "
+            f"progress {active.get('wins', 0)}/{active['target']}). "
+            "It must finish before you can register another bet."
+        )
+
+    bets[user_key] = {"target": target, "wins": 0, "created": time.time()}
+    _aura_save()
+    reward = AURA_BET_RULES[target]["reward"]
+    penalty = AURA_BET_RULES[target]["penalty"]
+    await msg.reply_text(
+        f"BET REGISTERED: {target} consecutive wins.\\n"
+        f"Reward: +{reward} AURA | If you lose any fight: -{penalty} AURA.\\n"
+        "Your next completed fight starts the bet."
+    )
+
+
+def _aura_settle_bet(chat_id, user_id, won):
+    """Count one completed fight for a player's active bet; return a result line."""
+    bets = _ag(chat_id)["bets"]
+    key = str(user_id)
+    bet = bets.get(key)
+    if not bet:
+        return None
+
+    target = int(bet.get("target", 0))
+    rules = AURA_BET_RULES.get(target)
+    if not rules:
+        bets.pop(key, None)
+        return None
+
+    profile = _ap(chat_id, user_id)
+    now = time.time()
+    if won:
+        bet["wins"] = int(bet.get("wins", 0)) + 1
+        if bet["wins"] < target:
+            return f"Bet progress: {bet['wins']}/{target} consecutive wins."
+        amount = rules["reward"]
+        profile["score"] = int(profile.get("score", 0)) + amount
+        profile.setdefault("history", []).append({
+            "time": now, "amount": amount, "reason": f"AURA bet: {target} consecutive wins"
+        })
+        bets.pop(key, None)
+        return f"BET WON: {target} consecutive wins! +{amount} AURA."
+    else:
+        amount = -rules["penalty"]
+        profile["score"] = int(profile.get("score", 0)) + amount
+        profile.setdefault("history", []).append({
+            "time": now, "amount": amount, "reason": f"AURA bet failed ({bet.get('wins', 0)}/{target} wins)"
+        })
+        bets.pop(key, None)
+        return f"BET FAILED: streak ended. {amount} AURA."
+
+
 async def aura_fight(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -2988,10 +3099,21 @@ async def aura_fight_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
     winner_profile.setdefault("history", []).append({"time": time.time(), "amount": stake, "reason": "battle win", "actor": loser})
     loser_profile["score"] = int(loser_profile.get("score", 0)) - stake
     loser_profile.setdefault("history", []).append({"time": time.time(), "amount": -stake, "reason": "battle loss", "actor": winner})
+
+    # Every completed fight counts for both participants, whether they created
+    # or accepted the challenge. Expired/unaccepted challenges never count.
+    winner_bet_result = _aura_settle_bet(chat_id, winner, True)
+    loser_bet_result = _aura_settle_bet(chat_id, loser, False)
+
     _aura_save()
     winner_name = q.from_user.first_name if winner == uid else "Challenger"
+    result_text = f"🏆 {winner_name} wins!\\n+{stake} AURA"
+    if winner_bet_result:
+        result_text += f"\\n\\n{winner_bet_result}"
+    if loser_bet_result:
+        result_text += f"\\n{loser_bet_result}"
     await q.answer()
-    await q.edit_message_text(f"🏆 {winner_name} wins!\\n+{stake} AURA")
+    await q.edit_message_text(result_text)
 
 async def aura_owner_score(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.effective_message; chat=update.effective_chat
@@ -3092,6 +3214,7 @@ def register_aura_handlers(app):
     app.add_handler(CommandHandler("top", aura_top), group=-1)
     app.add_handler(CommandHandler("quiz", aura_quiz), group=-1)
     app.add_handler(CommandHandler("fight", aura_fight), group=-1)
+    app.add_handler(CommandHandler("bet", aura_bet), group=-1)
     app.add_handler(CommandHandler("history", aura_history), group=-1)
     app.add_handler(CommandHandler("farm", aura_farm), group=-1)
     app.add_handler(CallbackQueryHandler(aura_quiz_callback, pattern=r"^aquiz:"), group=-1)
