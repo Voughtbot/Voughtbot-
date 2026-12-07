@@ -579,7 +579,7 @@ def _photo_to_gif_font(size):
 
 
 async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Turn a still image into a high-quality, silent MP4 animation for Telegram GIFs."""
+    """Convert a replied-to still image to a Telegram animation (silent MP4)."""
     msg = update.message
     if not msg or not msg.reply_to_message:
         if msg:
@@ -592,7 +592,6 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
         file_id = source.photo[-1].file_id
     elif source.document and (source.document.mime_type or "").startswith("image/"):
         file_id = source.document.file_id
-
     if not file_id:
         await msg.reply_text("پیامِ ریپلای‌شده باید شامل عکس باشد.")
         return
@@ -600,17 +599,10 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
     command_text = (msg.text or "").strip()
     is_persian = any("\u0600" <= char <= "\u06ff" for char in command_text)
     status_text = "در حال تبدیل عکس به GIF..." if is_persian else "Converting photo to GIF..."
-    error_text = (
-        "تبدیل عکس ناموفق بود. ممکن است حجم یا فرمت عکس مناسب نباشد."
-        if is_persian else
-        "Photo conversion failed. The image may be too large or use an unsupported format."
-    )
+    error_text = "تبدیل عکس ناموفق بود. جزئیات خطا در لاگ ثبت شد." if is_persian else "Photo conversion failed. The technical error was logged."
     status = await msg.reply_text(status_text)
-    try:
-        # imageio-ffmpeg ships a portable FFmpeg binary, avoiding a system-level
-        # FFmpeg installation on the hosting service.
-        import imageio_ffmpeg
 
+    try:
         telegram_file = await context.bot.get_file(file_id)
         source_bytes = io.BytesIO()
         await telegram_file.download_to_memory(out=source_bytes)
@@ -619,62 +611,70 @@ async def _handle_photo_to_gif(update: Update, context: ContextTypes.DEFAULT_TYP
         with Image.open(source_bytes) as opened:
             image = ImageOps.exif_transpose(opened).convert("RGB")
 
-        # Add a clean watermark: no filled rectangle, just readable white text
-        # with a fine dark outline, positioned like the user's reference image.
+        # Resize only when needed; retain the original aspect ratio and detail.
+        image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        if image.width % 2:
+            image = image.crop((0, 0, image.width - 1, image.height))
+        if image.height % 2:
+            image = image.crop((0, 0, image.width, image.height - 1))
+
+        # Text-only watermark: no rectangle or filled background.
         watermark = "@TheVoughtbot"
-        font_size = max(16, min(42, round(min(image.size) * 0.038)))
+        font_size = max(13, min(34, round(min(image.size) * 0.045)))
         font = _photo_to_gif_font(font_size)
         draw = ImageDraw.Draw(image)
-        stroke = max(1, round(font_size * 0.055))
+        stroke = max(1, round(font_size * 0.07))
         bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=stroke)
-        text_width = bbox[2] - bbox[0]
-        text_height = bbox[3] - bbox[1]
-        margin = max(8, round(font_size * 0.35))
-        # Fit the watermark even on narrow or low-resolution images.
+        text_width, text_height = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        margin = max(6, round(font_size * 0.30))
         if text_width + 2 * margin > image.width:
-            fitted_size = max(10, int(font_size * (image.width - 2 * margin) / max(1, text_width)))
-            font = _photo_to_gif_font(fitted_size)
-            stroke = max(1, round(fitted_size * 0.055))
+            font_size = max(9, int(font_size * max(0.25, (image.width - 2 * margin) / max(1, text_width))))
+            font = _photo_to_gif_font(font_size)
+            stroke = max(1, round(font_size * 0.07))
             bbox = draw.textbbox((0, 0), watermark, font=font, stroke_width=stroke)
-            text_width = bbox[2] - bbox[0]
-            text_height = bbox[3] - bbox[1]
+            text_width, text_height = bbox[2] - bbox[0], bbox[3] - bbox[1]
         x = max(0, image.width - text_width - margin)
         y = max(0, image.height - text_height - margin)
-        draw.text(
-            (x - bbox[0], y - bbox[1]), watermark, font=font,
-            fill=(255, 255, 255), stroke_width=stroke, stroke_fill=(20, 20, 20)
-        )
+        draw.text((x - bbox[0], y - bbox[1]), watermark, font=font,
+                  fill=(255, 255, 255), stroke_width=stroke, stroke_fill=(15, 15, 15))
 
-        with tempfile.TemporaryDirectory(prefix="voughtbot_gif_") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="voughtbot_animation_") as temp_dir:
             image_path = os.path.join(temp_dir, "source.png")
             video_path = os.path.join(temp_dir, "TheVoughtbot.mp4")
             image.save(image_path, format="PNG", optimize=True)
+
+            import imageio_ffmpeg
             ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
             command = [
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                "-loop", "1", "-i", image_path,
-                "-t", "1.2", "-r", "30", "-an",
-                "-vf", "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                video_path,
+                "-loop", "1", "-framerate", "30", "-i", image_path,
+                "-t", "1.2", "-an", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "17", "-profile:v", "baseline", "-level", "3.1",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", video_path,
             ]
-            subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            with open(video_path, "rb") as video_file:
-                animation = io.BytesIO(video_file.read())
+            try:
+                subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                with open(video_path, "rb") as video_file:
+                    animation_bytes = video_file.read()
+                if not animation_bytes:
+                    raise RuntimeError("FFmpeg produced an empty MP4 file")
+                animation = io.BytesIO(animation_bytes)
+                animation.name = "TheVoughtbot.mp4"
+                await context.bot.send_animation(
+                    chat_id=msg.chat_id, animation=animation,
+                    reply_to_message_id=msg.message_id,
+                    read_timeout=120, write_timeout=120, connect_timeout=30,
+                )
+            except subprocess.CalledProcessError as ffmpeg_error:
+                detail = (ffmpeg_error.stderr or b"").decode("utf-8", "replace")
+                print("Photo-to-GIF FFmpeg error:", detail or repr(ffmpeg_error))
+                raise RuntimeError("FFmpeg encoding failed: " + (detail[:1200] or repr(ffmpeg_error))) from ffmpeg_error
 
-        animation.seek(0)
-        animation.name = "TheVoughtbot.mp4"
-        await context.bot.send_animation(
-            chat_id=msg.chat_id,
-            animation=animation,
-            reply_to_message_id=msg.message_id,
-            read_timeout=120,
-            write_timeout=120,
-        )
         await status.delete()
     except Exception as exc:
-        print(f"Photo-to-GIF conversion failed: {exc}")
+        import traceback
+        print("Photo-to-GIF conversion failed:", repr(exc))
+        traceback.print_exc()
         try:
             await status.edit_text(error_text)
         except Exception:
