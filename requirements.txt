@@ -1,2 +1,3 @@
 python-telegram-bot[job-queue]
 Pillow>=10.0.0
+imageio-ffmpeg==0.6.0
