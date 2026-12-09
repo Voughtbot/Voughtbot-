@@ -2214,6 +2214,21 @@ def _advance_scheduled_item(target, group_id, index, item_count):
     save_schedule_settings()
 
 
+async def _is_current_group_member(context, chat_id, user_id):
+    """Return True only when Telegram currently reports the user in this group."""
+    try:
+        member = await context.bot.get_chat_member(int(chat_id), int(user_id))
+        if member.status in ("left", "kicked"):
+            return False
+        if member.status == "restricted" and not getattr(member, "is_member", False):
+            return False
+        return not member.user.is_bot
+    except Exception as e:
+        # Fail closed: an unverifiable user must not be tagged or selected.
+        print(f"Could not verify current membership for {user_id} in {chat_id}: {e}")
+        return False
+
+
 async def send_tag_to_group(context: ContextTypes.DEFAULT_TYPE, chat_id):
     members = group_members.get(str(chat_id), {})
     if not members or not two_hour_messages:
@@ -2224,6 +2239,8 @@ async def send_tag_to_group(context: ContextTypes.DEFAULT_TYPE, chat_id):
         try:
             member = await context.bot.get_chat_member(int(chat_id), int(user_id))
             if member.status in ("left", "kicked"):
+                continue
+            if member.status == "restricted" and not getattr(member, "is_member", False):
                 continue
             if member.user.id in (8862254257, 777000) or member.user.is_bot:
                 continue
@@ -2517,8 +2534,8 @@ async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
         "or -Aura / منفی آئورا for dynamic negative scoring. Extra words invalidate the phrase. "
         "For these dynamic reactions, group owners, the bot owner, HOMELANDER and SOLDIER BOY receive +20 to +40 "
         "for positive reactions and -1 to -19 for negative reactions; other players receive +1 to +19 "
-        "or -20 to -40 respectively. Daily limits: 10 positive and 10 negative actions per scorer; at most 3 negative actions against the same player. "
-        "A message/GIF can only be scored once.\\n\\n"
+        "or -20 to -40 respectively. Each scorer can use +Aura/-Aura a combined total of 3 times in any 24-hour period per group. "
+        "A message/GIF can only be scored once. The score announcement is posted as a reply to the original scored message.\\n\\n"
         "RANKS\\n"
         "HOMELANDER: 15000+ | SOLDIER BOY: 5000–14999 | BUTCHER: 3000–4999 | "
         "BLACK NOIR: 1000–2999 | A-TRAIN: 500–999 | QUEEN MAEVE: 300–499 | "
@@ -2771,6 +2788,20 @@ async def aura_score_phrase(update:Update,context:ContextTypes.DEFAULT_TYPE):
     positive = phrase in AURA_POSITIVE
     dynamic_reaction = phrase in AURA_PLUS_PHRASES or phrase in AURA_MINUS_PHRASES
     if dynamic_reaction:
+        now = time.time()
+        dynamic_uses = ap.setdefault("dynamic_aura_uses", [])
+        # Keep only successful dynamic +Aura/-Aura uses from the last 24 hours.
+        dynamic_uses[:] = [
+            float(stamp) for stamp in dynamic_uses
+            if now - float(stamp) < 86400
+        ]
+        if len(dynamic_uses) >= 3:
+            remaining = max(0, int(86400 - (now - min(dynamic_uses))))
+            hours, minutes = remaining // 3600, (remaining % 3600) // 60
+            return await msg.reply_text(
+                f"You have used all 3 +Aura/-Aura actions in the last 24 hours. "
+                f"Try again in {hours}h {minutes}m."
+            )
         actor_rank = _arank(int(ap.get("score", 0)))
         privileged = (
             actor_rank in ("HOMELANDER", "SOLDIER BOY")
@@ -2811,10 +2842,19 @@ async def aura_score_phrase(update:Update,context:ContextTypes.DEFAULT_TYPE):
         target_counter[tkey] = target_counter.get(tkey, 0) + 1
     if gif_unique:
         AURA["gif_scored"][gif_unique] = target.id
+    if dynamic_reaction:
+        ap.setdefault("dynamic_aura_uses", []).append(time.time())
     AURA["scored_messages"].append(scored_key)
     AURA["scoring_actions"].append(f"{chat.id}:{msg.message_id}")
     _aura_save()
-    await msg.reply_text(f"{amount:+} AURA")
+    # The score announcement belongs under the original message being scored,
+    # not under the scorer's command/reaction message.
+    await context.bot.send_message(
+        chat_id=chat.id,
+        text=f"{amount:+} AURA",
+        reply_to_message_id=msg.reply_to_message.message_id,
+        allow_sending_without_reply=True,
+    )
 
 async def _aura_send_question(context,user_id,chat_id,initial=False):
     p = _ap(chat_id, user_id)
@@ -3248,10 +3288,18 @@ async def aura_bomb(update:Update,context:ContextTypes.DEFAULT_TYPE):
             f"The daily bomb has already been used. Try again in {hours}h {minutes}m."
         )
 
-    eligible = [
-        int(uid) for uid, profile in group.get("players", {}).items()
-        if int(uid) != actor.id and profile.get("joined") and not _aura_active(profile)
-    ]
+    eligible = []
+    for uid, profile in group.get("players", {}).items():
+        try:
+            candidate_id = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if candidate_id == actor.id or not profile.get("joined") or _aura_active(profile):
+            continue
+        # Leaving the Telegram group does not remove the AURA profile or score,
+        # but an absent member must never be selected for the daily bomb.
+        if await _is_current_group_member(context, chat.id, candidate_id):
+            eligible.append(candidate_id)
     if not eligible:
         return await msg.reply_text("There is no other eligible AURA player to receive the bomb.")
 
