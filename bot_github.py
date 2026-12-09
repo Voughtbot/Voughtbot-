@@ -2367,10 +2367,13 @@ async def two_hour_random_mention(context: ContextTypes.DEFAULT_TYPE):
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import CommandHandler, CallbackQueryHandler, ChatMemberHandler
 from datetime import datetime, timezone
+from html import escape as html_escape
 
 AURA_FILE = persistent_file("aura_data.json")
-AURA_POSITIVE = {"حق": 2, "right": 2, "دست خوش": 3, "well done": 3, "احسنت": 2, "excellent": 2, "گیف شاهکار": 5, "masterpiece gif": 5}
-AURA_NEGATIVE = {"مزخرف": -2, "trash": -2, "مزخرف خالص": -3, "pure trash": -3, "کصشر مطلق": -5, "absolute bullshit": -5, "گیف کصشر": -5, "trash gif": -5}
+AURA_POSITIVE = {"حق": 2, "right": 2, "دست خوش": 3, "well done": 3, "احسنت": 2, "excellent": 2, "گیف شاهکار": 5, "masterpiece gif": 5, "مثبت آئورا": 0, "+aura": 0}
+AURA_NEGATIVE = {"مزخرف": -2, "trash": -2, "مزخرف خالص": -3, "pure trash": -3, "کصشر مطلق": -5, "absolute bullshit": -5, "گیف کصشر": -5, "trash gif": -5, "منفی آئورا": 0, "-aura": 0}
+AURA_PLUS_PHRASES = {"مثبت آئورا", "+aura"}
+AURA_MINUS_PHRASES = {"منفی آئورا", "-aura"}
 AURA_RANKS = [("HOMELANDER",15000),("SOLDIER BOY",5000),("BUTCHER",3000),("BLACK NOIR",1000),("A-TRAIN",500),("QUEEN MAEVE",300),("STORMFRONT",200),("THE DEEP",100),("HUGHIE",0),("STARLIGHT",-10**30)]
 AURA_QUESTIONS = [
  ("Are you a Homelander supporter?",20,50,-30,-20,"Homelander Supporter"),
@@ -2448,6 +2451,10 @@ def _ag(chat_id):
     )
     # Added without changing the AURA reset version, so existing scores survive.
     group.setdefault("bets", {})
+    group.setdefault("bomb_last", 0)
+    group.setdefault("bomb_actor", None)
+    group.setdefault("bomb_target", None)
+    group.setdefault("bomb_amount", None)
     return group
 def _ap(chat_id, user_id):
     g = _ag(chat_id)
@@ -2494,19 +2501,23 @@ async def aura_help(update:Update,context:ContextTypes.DEFAULT_TYPE):
         "/bet [3|5|7] — Bet on consecutive fight wins\\n"
         "/history — View your recent score history\\n"
         "/farm — Daily AURA farming (once every 24 hours; -10 to +60)\\n"
+        "/bomb — Trigger the group daily AURA bomb (once every 24 hours)\\n"
         "/guide — Show this guide\\n"
         "/aura_start and /aura_stop — Group owner only\\n\\n"
         "JOINING & QUIZZES\\n"
         "Use /join in the group. Registration is one-time. You receive one initial question. "
         "Each question can be answered only once; it expires after 2 minutes. An unanswered question costs 100 AURA. "
         "There are 9 available questions. /quiz can be used once every 24 hours.\\n"
-        "After the quiz questions are exhausted, use /farm once every 24 hours for a random result from -10 to +60 AURA.\\n\\n"
+        "After the quiz questions are exhausted, use /farm once every 24 hours for a random result from -10 to +60 AURA. The /bomb command is available once per group every 24 hours; the caller is excluded and one other joined player loses 20 to 120 AURA.\\n\\n"
         "MESSAGE SCORING\\n"
         "Reply to a player's message with exactly one phrase: "
         "RIGHT (+2), WELL DONE (+3), EXCELLENT (+2), MASTERPIECE GIF (+5), "
         "TRASH (-2), PURE TRASH (-3), ABSOLUTE BULLSHIT (-5), or TRASH GIF (-5). "
-        "Persian equivalents are also accepted. Extra words invalidate the phrase. "
-        "Daily limits: 10 positive and 10 negative actions per scorer; at most 3 negative actions against the same player. "
+        "Persian equivalents are also accepted. You can also reply with +Aura / مثبت آئورا for dynamic positive scoring, "
+        "or -Aura / منفی آئورا for dynamic negative scoring. Extra words invalidate the phrase. "
+        "For these dynamic reactions, group owners, the bot owner, HOMELANDER and SOLDIER BOY receive +20 to +40 "
+        "for positive reactions and -1 to -19 for negative reactions; other players receive +1 to +19 "
+        "or -20 to -40 respectively. Daily limits: 10 positive and 10 negative actions per scorer; at most 3 negative actions against the same player. "
         "A message/GIF can only be scored once.\\n\\n"
         "RANKS\\n"
         "HOMELANDER: 15000+ | SOLDIER BOY: 5000–14999 | BUTCHER: 3000–4999 | "
@@ -2554,15 +2565,18 @@ async def aura_publish_commands(app):
         BotCommand("bet", "Bet on consecutive fight wins"),
         BotCommand("history", "View score history"),
         BotCommand("farm", "Daily AURA farming"),
+        BotCommand("bomb", "Trigger the daily AURA bomb"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
     try:
-        # Clear default/private scopes; publish one canonical list in groups only.
-        await app.bot.set_my_commands([])
+        # Publish the command list as the default, explicitly for all groups,
+        # and keep the private-chat menu empty. Group scope takes precedence
+        # in groups, while private chats remain without AURA commands.
+        await app.bot.set_my_commands(commands)
         await app.bot.set_my_commands([], scope=BotCommandScopeAllPrivateChats())
         await app.bot.set_my_commands(commands, scope=BotCommandScopeAllGroupChats())
-        print("AURA group-only slash-command menu published.")
+        print("AURA command menu published for group chats.")
     except Exception as e:
         print(f"Could not publish AURA command menu: {e}")
 
@@ -2755,7 +2769,20 @@ async def aura_score_phrase(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not ap.get("joined") or not tp.get("joined") or ap.get("suspicious") or _aura_active(ap) or _aura_cheat_suspended(tp):
         return
     positive = phrase in AURA_POSITIVE
-    amount = (AURA_POSITIVE if positive else AURA_NEGATIVE)[phrase]
+    dynamic_reaction = phrase in AURA_PLUS_PHRASES or phrase in AURA_MINUS_PHRASES
+    if dynamic_reaction:
+        actor_rank = _arank(int(ap.get("score", 0)))
+        privileged = (
+            actor_rank in ("HOMELANDER", "SOLDIER BOY")
+            or await _aura_group_owner(update, context)
+            or await _aura_owner(update)
+        )
+        if phrase in AURA_PLUS_PHRASES:
+            amount = random.randint(20, 40) if privileged else random.randint(1, 19)
+        else:
+            amount = -random.randint(1, 19) if privileged else -random.randint(20, 40)
+    else:
+        amount = (AURA_POSITIVE if positive else AURA_NEGATIVE)[phrase]
     key = "positive" if positive else "negative"
     day = _aura_day()
     used = ap.setdefault(key, {})
@@ -3197,6 +3224,65 @@ async def aura_farm(update:Update,context:ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def aura_bomb(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    """One group-wide bomb every 24 hours; the caller cannot be selected."""
+    chat = update.effective_chat
+    actor = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup") or not actor or not msg:
+        return
+    group = _ag(chat.id)
+    if not group.get("enabled"):
+        return await msg.reply_text("AURA is not active here.")
+    actor_profile = _ap(chat.id, actor.id)
+    if not actor_profile.get("joined"):
+        return await msg.reply_text("Join AURA first with /join.")
+
+    now = time.time()
+    last_bomb = float(group.get("bomb_last", 0) or 0)
+    remaining = 86400 - (now - last_bomb)
+    if remaining > 0:
+        hours = int(remaining // 3600)
+        minutes = int((remaining % 3600) // 60)
+        return await msg.reply_text(
+            f"The daily bomb has already been used. Try again in {hours}h {minutes}m."
+        )
+
+    eligible = [
+        int(uid) for uid, profile in group.get("players", {}).items()
+        if int(uid) != actor.id and profile.get("joined") and not _aura_active(profile)
+    ]
+    if not eligible:
+        return await msg.reply_text("There is no other eligible AURA player to receive the bomb.")
+
+    target_id = random.choice(eligible)
+    amount = -random.randint(20, 120)
+    applied = await _aura_apply_score(
+        context, chat.id, target_id, amount, "daily AURA bomb", actor.id
+    )
+    if not applied:
+        return await msg.reply_text("The bomb could not be applied. No cooldown was used.")
+
+    group["bomb_last"] = now
+    group["bomb_actor"] = actor.id
+    group["bomb_target"] = target_id
+    group["bomb_amount"] = amount
+    _aura_save()
+
+    try:
+        target_member = await context.bot.get_chat_member(chat.id, target_id)
+        target_name = target_member.user.full_name
+    except Exception:
+        target_name = "Player"
+    target_mention = f'<a href="tg://user?id={target_id}">{html_escape(target_name)}</a>'
+    actor_mention = f'<a href="tg://user?id={actor.id}">{html_escape(actor.full_name)}</a>'
+    await msg.reply_text(
+        f"💣 {target_mention}, you were hit by the daily AURA bomb!\n"
+        f"At the command of {actor_mention}, {abs(amount)} AURA was deducted from your score.",
+        parse_mode="HTML"
+    )
+
+
 async def aura_history(update:Update,context:ContextTypes.DEFAULT_TYPE):
     chat=update.effective_chat; user=update.effective_user
     if not chat or chat.type not in ("group","supergroup"): return
@@ -3217,6 +3303,7 @@ def register_aura_handlers(app):
     app.add_handler(CommandHandler("bet", aura_bet), group=-1)
     app.add_handler(CommandHandler("history", aura_history), group=-1)
     app.add_handler(CommandHandler("farm", aura_farm), group=-1)
+    app.add_handler(CommandHandler("bomb", aura_bomb), group=-1)
     app.add_handler(CallbackQueryHandler(aura_quiz_callback, pattern=r"^aquiz:"), group=-1)
     app.add_handler(CallbackQueryHandler(aura_fight_callback, pattern=r"^afight:"), group=-1)
     app.add_handler(MessageHandler(
