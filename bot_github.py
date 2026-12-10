@@ -2472,6 +2472,7 @@ def _ag(chat_id):
     group.setdefault("bomb_actor", None)
     group.setdefault("bomb_target", None)
     group.setdefault("bomb_amount", None)
+    group.setdefault("roulette_pending", [])
     return group
 def _ap(chat_id, user_id):
     g = _ag(chat_id)
@@ -2583,6 +2584,7 @@ async def aura_publish_commands(app):
         BotCommand("history", "View score history"),
         BotCommand("farm", "Daily AURA farming"),
         BotCommand("bomb", "Trigger the daily AURA bomb"),
+        BotCommand("roulette", "Spin the AURA roulette"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
@@ -2611,6 +2613,10 @@ async def aura_publish_commands(app):
                 app.job_queue.run_once(aura_quiz_expire, 0, data=data)
             else:
                 app.job_queue.run_once(aura_quiz_expire, remaining, data=data)
+    for gid, group in AURA.get("groups", {}).items():
+        for pending in group.get("roulette_pending", []):
+            data = {"chat_id": int(gid), "spin_id": str(pending.get("spin_id"))}
+            app.job_queue.run_once(roulette_reveal, 0, data=data)
 
 async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.effective_message; chat=update.effective_chat; inviter=update.effective_user
@@ -3337,6 +3343,233 @@ async def aura_history(update:Update,context:ContextTypes.DEFAULT_TYPE):
     p=_ap(chat.id,user.id); entries=p.get("history",[])[-10:]
     lines=["YOUR AURA HISTORY"]+[f"{x['amount']:+} — {x['reason']}" for x in reversed(entries)]
     await update.effective_message.reply_text("\n".join(lines))
+
+# ===================== AURA ROULETTE =====================
+ROULETTE_FILE = persistent_file("aura_roulette_config.json")
+ROULETTE_RESULTS = ["x8", "x2", "x0", "minus1", "plus50", "plus100", "plus150", "pooch"]
+ROULETTE_LABELS = {
+    "x8": "×8", "x2": "×2", "x0": "×0", "minus1": "×−1",
+    "plus50": "+50", "plus100": "+100", "plus150": "+150", "pooch": "پوچ"
+}
+
+def _roulette_load():
+    data = _load_json_dict(ROULETTE_FILE, {})
+    data.setdefault("ready", False)
+    data.setdefault("animations", {})
+    data.setdefault("draft", None)
+    data.setdefault("edit_pending", None)
+    return data
+
+ROULETTE_CONFIG = _roulette_load()
+
+def _roulette_save():
+    _save_json(ROULETTE_FILE, ROULETTE_CONFIG)
+
+async def _roulette_is_owner(update):
+    return await _aura_owner(update)
+
+async def roulette_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not chat or chat.type != "private" or not await _roulette_is_owner(update):
+        return
+    ROULETTE_CONFIG["draft"] = {"owner_id": update.effective_user.id, "step": 0, "animations": {}}
+    _roulette_save()
+    await update.effective_message.reply_text(
+        "🎰 تنظیم اولیه گردونه شروع شد.\n"
+        "لطفاً انیمیشن ×8 را به‌صورت GIF/Animation ارسال کن.\n"
+        "تنظیم فعال قبلی تا زمان تأیید نهایی دست‌نخورده می‌ماند."
+    )
+
+async def roulette_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not chat or chat.type != "private" or not await _roulette_is_owner(update):
+        return
+    if not ROULETTE_CONFIG.get("ready"):
+        return await update.effective_message.reply_text("ابتدا با /roulette_setup هر ۸ گیف را ثبت و تأیید کن.")
+    rows = [[InlineKeyboardButton(ROULETTE_LABELS[k], callback_data=f"roulette_edit:{k}")] for k in ROULETTE_RESULTS]
+    await update.effective_message.reply_text(
+        "کدام گیف را می‌خواهی جایگزین کنی؟ با انتخاب نتیجه، فقط همان گیف عوض می‌شود.",
+        reply_markup=InlineKeyboardMarkup(rows)
+    )
+
+async def roulette_setup_animation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not msg or not user or not chat or chat.type != "private" or not await _roulette_is_owner(update):
+        return
+    animation = msg.animation
+    if not animation:
+        return
+    edit_pending = ROULETTE_CONFIG.get("edit_pending") or {}
+    edit_key = edit_pending.get("key") if int(edit_pending.get("owner_id", 0)) == user.id else None
+    if edit_key in ROULETTE_RESULTS:
+        ROULETTE_CONFIG.setdefault("animations", {})[edit_key] = animation.file_id
+        ROULETTE_CONFIG["edit_pending"] = None
+        _roulette_save()
+        return await msg.reply_text(f"✅ گیف {ROULETTE_LABELS[edit_key]} با موفقیت جایگزین و ذخیره شد. گردونه همچنان فعال است.")
+
+    draft = ROULETTE_CONFIG.get("draft")
+    if not draft or int(draft.get("owner_id", 0)) != user.id:
+        return
+    step = int(draft.get("step", 0))
+    if step < 0 or step >= len(ROULETTE_RESULTS):
+        return
+    key = ROULETTE_RESULTS[step]
+    draft.setdefault("animations", {})[key] = animation.file_id
+    draft["step"] = step + 1
+    _roulette_save()
+    if draft["step"] < len(ROULETTE_RESULTS):
+        next_key = ROULETTE_RESULTS[draft["step"]]
+        return await msg.reply_text(
+            f"✅ گیف {ROULETTE_LABELS[key]} ذخیره شد.\n"
+            f"مرحله {draft['step'] + 1} از ۸: حالا انیمیشن {ROULETTE_LABELS[next_key]} را بفرست."
+        )
+
+    for result_key in ROULETTE_RESULTS:
+        try:
+            await context.bot.send_animation(
+                chat_id=chat.id, animation=draft["animations"][result_key],
+                caption=f"پیش‌نمایش نتیجه {ROULETTE_LABELS[result_key]}"
+            )
+        except Exception as exc:
+            return await msg.reply_text(f"❌ ارسال پیش‌نمایش {ROULETTE_LABELS[result_key]} ناموفق بود: {exc}\nتنظیم قبلی همچنان فعال است.")
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ تأیید نهایی و فعال‌سازی", callback_data="roulette_setup:confirm")],
+        [InlineKeyboardButton("❌ لغو", callback_data="roulette_setup:cancel")]
+    ])
+    await msg.reply_text("هر ۸ گیف دریافت شد. پس از بررسی پیش‌نمایش‌ها، تأیید نهایی را بزن.", reply_markup=keyboard)
+
+async def roulette_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not await _roulette_is_owner(update) or not update.effective_chat or update.effective_chat.type != "private":
+        return await query.edit_message_text("فقط مالک بات می‌تواند تنظیمات گردونه را تأیید کند.")
+    draft = ROULETTE_CONFIG.get("draft")
+    if not draft or int(draft.get("owner_id", 0)) != update.effective_user.id:
+        return await query.edit_message_text("تنظیم در انتظار تأیید پیدا نشد.")
+    if query.data.endswith(":cancel"):
+        ROULETTE_CONFIG["draft"] = None
+        _roulette_save()
+        return await query.edit_message_text("تنظیم جدید لغو شد؛ نسخه فعال قبلی بدون تغییر باقی ماند.")
+    animations = draft.get("animations", {})
+    if any(k not in animations for k in ROULETTE_RESULTS):
+        return await query.edit_message_text("تنظیم ناقص است؛ دوباره /roulette_setup را اجرا کن.")
+    ROULETTE_CONFIG["animations"] = animations
+    ROULETTE_CONFIG["ready"] = True
+    ROULETTE_CONFIG["draft"] = None
+    _roulette_save()
+    await query.edit_message_text("✅ گردونه AURA با موفقیت فعال شد! هر ۸ نتیجه شانس برابر ۱۲٫۵٪ دارند.")
+
+async def roulette_reveal(context: ContextTypes.DEFAULT_TYPE):
+    data = context.job.data
+    chat_id = int(data["chat_id"])
+    spin_id = str(data["spin_id"])
+    group = _ag(chat_id)
+    pending = group.setdefault("roulette_pending", [])
+    record = next((x for x in pending if str(x.get("spin_id")) == spin_id), None)
+    if not record:
+        return
+    pending.remove(record)
+    _aura_save()
+    text = (
+        f"🎰 نتیجه گردونه برای {html_escape(record['name'])}: <b>{ROULETTE_LABELS[record['result']]}</b>\n"
+        f"تغییر موجودی: <b>{int(record['delta']):+,} AURA</b>\n"
+        f"موجودی جدید: <b>{int(record['score']):,} AURA</b>\n"
+        + ("چرخش رایگان" if record.get("free") else "هزینه چرخش: ۵۰ آئورا")
+    )
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_to_message_id=int(record["animation_message_id"]))
+    except Exception as exc:
+        print(f"AURA roulette reveal failed for {chat_id}: {exc}")
+
+async def roulette_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not await _roulette_is_owner(update) or not update.effective_chat or update.effective_chat.type != "private":
+        return await query.edit_message_text("فقط مالک بات می‌تواند گیف‌ها را ویرایش کند.")
+    key = query.data.split(":", 1)[1]
+    if key not in ROULETTE_RESULTS:
+        return await query.edit_message_text("نتیجه نامعتبر است.")
+    ROULETTE_CONFIG["edit_pending"] = {"owner_id": update.effective_user.id, "key": key}
+    _roulette_save()
+    await query.edit_message_text(f"انیمیشن جدید نتیجه {ROULETTE_LABELS[key]} را ارسال کن. با ارسال آن، فقط همین گیف جایگزین می‌شود.")
+
+async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    msg = update.effective_message
+    if not chat or chat.type not in ("group", "supergroup") or not user or not msg:
+        return
+    group = _ag(chat.id)
+    if not group.get("enabled"):
+        return await msg.reply_text("گردونه فقط در گروهی فعال است که بازی AURA در آن روشن باشد.")
+    profile = group.get("players", {}).get(str(user.id))
+    if not profile or not profile.get("joined"):
+        return await msg.reply_text("برای استفاده از گردونه ابتدا در همین گروه با /join وارد بازی AURA شو.")
+    if not ROULETTE_CONFIG.get("ready") or any(k not in ROULETTE_CONFIG.get("animations", {}) for k in ROULETTE_RESULTS):
+        return await msg.reply_text("گردونه هنوز توسط مالک بات تنظیم و تأیید نشده است.")
+
+    now = time.time()
+    free_spins = group.setdefault("roulette_free_spins", {})
+    last_free = float(free_spins.get(str(user.id), 0) or 0)
+    free = (now - last_free) >= 86400
+    fee = 0 if free else 50
+    old_score = int(profile.get("score", 0))
+    base_score = old_score - fee
+    result = random.choice(ROULETTE_RESULTS)  # uniform: exactly 1/8 per result
+    if result == "x8": new_score = base_score * 8
+    elif result == "x2": new_score = base_score * 2
+    elif result == "x0": new_score = 0
+    elif result == "minus1": new_score = base_score if base_score < 0 else -base_score
+    elif result == "plus50": new_score = base_score + 50
+    elif result == "plus100": new_score = base_score + 100
+    elif result == "plus150": new_score = base_score + 150
+    else: new_score = base_score
+
+    profile["score"] = int(new_score)
+    delta = int(new_score - old_score)
+    profile.setdefault("history", []).append({
+        "time": now, "amount": delta,
+        "reason": f"AURA roulette {ROULETTE_LABELS[result]}" + (" (paid spin: 50 AURA fee)" if fee else " (free spin)"),
+        "actor": user.id
+    })
+    if free:
+        free_spins[str(user.id)] = now
+    _aura_save()
+    if profile["score"] <= -100000:
+        try:
+            member = await context.bot.get_chat_member(chat.id, user.id)
+            if member.status not in ("creator", "administrator"):
+                await context.bot.ban_chat_member(chat.id, user.id, until_date=int(now + 86400))
+        except Exception as exc:
+            print(f"AURA roulette auto-ban failed: {exc}")
+
+    try:
+        animation_message = await context.bot.send_animation(
+            chat_id=chat.id, animation=ROULETTE_CONFIG["animations"][result],
+            reply_to_message_id=msg.message_id
+        )
+        spin_id = f"{user.id}:{int(now * 1000)}"
+        pending = group.setdefault("roulette_pending", [])
+        pending.append({
+            "spin_id": spin_id, "user_id": user.id, "name": user.full_name,
+            "result": result, "delta": delta, "score": new_score, "free": free,
+            "animation_message_id": animation_message.message_id,
+        })
+        _aura_save()
+        context.job_queue.run_once(
+            roulette_reveal, 20,
+            data={"chat_id": chat.id, "spin_id": spin_id},
+            name=f"roulette_reveal_{chat.id}_{spin_id}"
+        )
+    except Exception as exc:
+        # Score is persisted even if Telegram rejects the animation; reveal the result immediately.
+        await msg.reply_text(f"نتیجه ثبت شد ({ROULETTE_LABELS[result]})، اما ارسال گیف ناموفق بود: {exc}")
+
+# ===================== END AURA ROULETTE =====================
+
+
 def register_aura_handlers(app):
     # AURA commands are group-only and have one canonical spelling each.
     app.add_handler(CommandHandler("aura_start", aura_start), group=-1)
@@ -3371,6 +3604,12 @@ def register_aura_handlers(app):
     app.add_handler(MessageHandler(
         filters.TEXT & filters.REPLY, aura_score_phrase
     ), group=-1)
+    app.add_handler(CommandHandler("roulette_setup", roulette_setup), group=-1)
+    app.add_handler(CommandHandler("roulette_edit", roulette_edit), group=-1)
+    app.add_handler(CommandHandler("roulette", aura_roulette), group=-1)
+    app.add_handler(CallbackQueryHandler(roulette_setup_callback, pattern=r"^roulette_setup:"), group=-1)
+    app.add_handler(CallbackQueryHandler(roulette_edit_callback, pattern=r"^roulette_edit:"), group=-1)
+    app.add_handler(MessageHandler(filters.ANIMATION, roulette_setup_animation), group=-1)
 
 # ===================== END AURA GAME ADD-ON =====================
 
