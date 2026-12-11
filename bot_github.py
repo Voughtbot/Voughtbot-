@@ -2588,6 +2588,7 @@ async def aura_publish_commands(app):
         BotCommand("farm", "Daily AURA farming"),
         BotCommand("bomb", "Trigger the daily AURA bomb"),
         BotCommand("roulette", "Spin the AURA roulette"),
+        BotCommand("teamupfight", "Start TEAM-UP FIGHT (4 players)"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
@@ -3406,6 +3407,8 @@ async def roulette_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def roulette_setup_animation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if "teamfight_setup_animation" in globals() and await teamfight_setup_animation(update, context):
+        return
     msg = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
@@ -3763,6 +3766,382 @@ async def weekly_bomb_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 # ===================== END AURA ROULETTE =====================
 
 
+
+# ======================= TEAM-UP FIGHT =======================
+TEAMFIGHT_FILE = persistent_file("team_up_fight.json")
+TEAMFIGHT_STATES = [
+    ("blue", "up", "red", "up", "Blue attacks UP; Red dodges UP"),
+    ("blue", "up", "red", "down", "Blue attacks UP; Red dodges DOWN"),
+    ("blue", "down", "red", "up", "Blue attacks DOWN; Red dodges UP"),
+    ("blue", "down", "red", "down", "Blue attacks DOWN; Red dodges DOWN"),
+    ("red", "up", "blue", "up", "Red attacks UP; Blue dodges UP"),
+    ("red", "up", "blue", "down", "Red attacks UP; Blue dodges DOWN"),
+    ("red", "down", "blue", "up", "Red attacks DOWN; Blue dodges UP"),
+    ("red", "down", "blue", "down", "Red attacks DOWN; Blue dodges DOWN"),
+]
+TEAMFIGHT_CONFIG = _load_json_dict(TEAMFIGHT_FILE, {})
+TEAMFIGHT_CONFIG.setdefault("ready", False)
+TEAMFIGHT_CONFIG.setdefault("animations", {})
+TEAMFIGHT_CONFIG.setdefault("draft", None)
+TEAMFIGHT_CONFIG.setdefault("groups", {})
+
+def _teamfight_save():
+    _save_json(TEAMFIGHT_FILE, TEAMFIGHT_CONFIG)
+
+def _tf_group(chat_id):
+    return TEAMFIGHT_CONFIG.setdefault("groups", {}).setdefault(str(chat_id), {"lobby": None, "quota": {}})
+
+def _tf_name(player):
+    return html_escape(str(player.get("name") or f"Player {player['id']}"))
+
+def _tf_keyboard_join():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Join TEAM-UP FIGHT", callback_data="tf:join")]])
+
+async def teamfight_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or update.effective_chat.type != "private" or not await _aura_owner(update):
+        return
+    TEAMFIGHT_CONFIG["draft"] = {"owner_id": update.effective_user.id, "step": 0, "animations": {}}
+    _teamfight_save()
+    await update.effective_message.reply_text(
+        "تنظیم انیمیشن‌های TEAM-UP FIGHT شروع شد. ۸ گیف را دقیقاً به ترتیب زیر بفرست:\n\n"
+        "۱) آبی ضربه به بالا می‌زند؛ قرمز به بالا جاخالی می‌دهد.\n"
+        "۲) آبی ضربه به بالا می‌زند؛ قرمز به پایین جاخالی می‌دهد.\n"
+        "۳) آبی ضربه به پایین می‌زند؛ قرمز به بالا جاخالی می‌دهد.\n"
+        "۴) آبی ضربه به پایین می‌زند؛ قرمز به پایین جاخالی می‌دهد.\n"
+        "۵) قرمز ضربه به بالا می‌زند؛ آبی به بالا جاخالی می‌دهد.\n"
+        "۶) قرمز ضربه به بالا می‌زند؛ آبی به پایین جاخالی می‌دهد.\n"
+        "۷) قرمز ضربه به پایین می‌زند؛ آبی به بالا جاخالی می‌دهد.\n"
+        "۸) قرمز ضربه به پایین می‌زند؛ آبی به پایین جاخالی می‌دهد.\n\n"
+        "حالت اول را بفرست: آبی ضربه به بالا می‌زند؛ قرمز به بالا جاخالی می‌دهد.\n"
+        "گیف‌های فعال قبلی تا تأیید نهایی تغییر نمی‌کنند."
+    )
+
+async def teamfight_setup_animation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    draft = TEAMFIGHT_CONFIG.get("draft")
+    if not msg or not user or not chat or chat.type != "private" or not draft or int(draft.get("owner_id", 0)) != user.id or not await _aura_owner(update):
+        return False
+    if not msg.animation:
+        return False
+    step = int(draft.get("step", 0))
+    if step < 0 or step >= 8:
+        return False
+    draft.setdefault("animations", {})[str(step)] = msg.animation.file_id
+    draft["step"] = step + 1
+    _teamfight_save()
+    if draft["step"] < 8:
+        persian_states = [
+            "آبی ضربه به بالا می‌زند؛ قرمز به بالا جاخالی می‌دهد.",
+            "آبی ضربه به بالا می‌زند؛ قرمز به پایین جاخالی می‌دهد.",
+            "آبی ضربه به پایین می‌زند؛ قرمز به بالا جاخالی می‌دهد.",
+            "آبی ضربه به پایین می‌زند؛ قرمز به پایین جاخالی می‌دهد.",
+            "قرمز ضربه به بالا می‌زند؛ آبی به بالا جاخالی می‌دهد.",
+            "قرمز ضربه به بالا می‌زند؛ آبی به پایین جاخالی می‌دهد.",
+            "قرمز ضربه به پایین می‌زند؛ آبی به بالا جاخالی می‌دهد.",
+            "قرمز ضربه به پایین می‌زند؛ آبی به پایین جاخالی می‌دهد.",
+        ]
+        await msg.reply_text(f"✅ گیف {step+1} از ۸ ذخیره شد.\n\nحالت بعدی ({step+2}/8): {persian_states[step+1]}")
+        return True
+    for i, state in enumerate(TEAMFIGHT_STATES):
+        try:
+            await context.bot.send_animation(chat_id=chat.id, animation=draft["animations"][str(i)], caption=f"{i+1}/8 — {state[4]}")
+        except Exception as exc:
+            await msg.reply_text(f"Could not preview GIF {i+1}: {exc}. Existing active GIFs are unchanged.")
+            return True
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirm and activate", callback_data="tfsetup:confirm"), InlineKeyboardButton("❌ Cancel", callback_data="tfsetup:cancel")]])
+    await msg.reply_text("All 8 GIFs received and previewed in order. Confirm to activate them.", reply_markup=kb)
+    return True
+
+async def teamfight_setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not update.effective_chat or update.effective_chat.type != "private" or not await _aura_owner(update):
+        return await q.edit_message_text("Only the bot owner can confirm these GIFs.")
+    draft = TEAMFIGHT_CONFIG.get("draft") or {}
+    if int(draft.get("owner_id", 0)) != update.effective_user.id:
+        return await q.edit_message_text("This setup does not belong to you.")
+    if q.data == "tfsetup:confirm":
+        if len(draft.get("animations", {})) != 8:
+            return await q.edit_message_text("Setup is incomplete. Run /teamfight_setup again.")
+        TEAMFIGHT_CONFIG["animations"] = dict(draft["animations"])
+        TEAMFIGHT_CONFIG["ready"] = True
+        TEAMFIGHT_CONFIG["draft"] = None
+        _teamfight_save()
+        return await q.edit_message_text("✅ TEAM-UP FIGHT animations are now active. The event can be started in a group.")
+    TEAMFIGHT_CONFIG["draft"] = None
+    _teamfight_save()
+    await q.edit_message_text("Setup cancelled. Previous active animations were kept.")
+
+async def teamfight_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    if not TEAMFIGHT_CONFIG.get("ready") or len(TEAMFIGHT_CONFIG.get("animations", {})) != 8:
+        return await msg.reply_text("TEAM-UP FIGHT is not configured yet. The bot owner must finish /teamfight_setup in private chat.")
+    if not _ag(chat.id).get("enabled"):
+        return await msg.reply_text("AURA must be active in this group first.")
+    g = _tf_group(chat.id)
+    if g.get("lobby"):
+        return await msg.reply_text("A TEAM-UP FIGHT lobby or match is already active in this group.")
+    g["lobby"] = {"status": "joining", "players": [], "chat_id": chat.id, "created": time.time()}
+    _teamfight_save()
+    await msg.reply_text("⚔️ TEAM-UP FIGHT\nFour registered AURA players are needed. Join below. Each player has 3 match entries per rolling 24 hours.", reply_markup=_tf_keyboard_join())
+
+async def _tf_begin_pairing(context, chat_id, lobby):
+    players = lobby["players"]
+    first = players[0]
+    candidates = players[1:]
+    lobby["status"] = "choose_partner"
+    lobby["chooser"] = first["id"]
+    lobby["partner_candidates"] = [p["id"] for p in candidates]
+    _teamfight_save()
+    rows = [[InlineKeyboardButton(p["name"], callback_data=f"tf:pick:{p['id']}")] for p in candidates]
+    await context.bot.send_message(chat_id, f"{first['name']}, choose your teammate. They must confirm.", reply_markup=InlineKeyboardMarkup(rows))
+
+async def _tf_start_match(context, chat_id, lobby, blue, red):
+    now = time.time()
+    quota = _tf_group(chat_id)["quota"]
+    for p in lobby["players"]:
+        entries = [float(t) for t in quota.get(str(p["id"]), []) if now - float(t) < 86400]
+        if len(entries) >= 3:
+            await context.bot.send_message(chat_id, f"{p['name']} has used all 3 TEAM-UP FIGHT entries in the last 24 hours. Lobby cancelled; no quota was consumed.")
+            _tf_group(chat_id)["lobby"] = None
+            _teamfight_save()
+            return
+    for p in lobby["players"]:
+        quota.setdefault(str(p["id"]), []).append(now)
+    lobby.update({"status": "match", "blue": blue, "red": red, "round": 1, "team_score": {"blue": 0, "red": 0}, "history": [], "current": None})
+    _teamfight_save()
+    await context.bot.send_message(chat_id,
+        "🔵 BLUE TEAM\n" + " & ".join(p["name"] for p in blue) +
+        "\n\n🔴 RED TEAM\n" + " & ".join(p["name"] for p in red) +
+        "\n\nThe teams are locked. Round 1 begins!"
+    )
+    await _tf_begin_round(context, chat_id, lobby)
+
+async def _tf_begin_round(context, chat_id, lobby):
+    rnd = int(lobby["round"])
+    if rnd in (1, 2):
+        blue = lobby["blue"][rnd-1]
+        red = lobby["red"][rnd-1]
+    else:
+        blue, red = lobby["round3_pair"]
+    attacker_color = random.choice(["blue", "red"])
+    attacker = blue if attacker_color == "blue" else red
+    defender = red if attacker_color == "blue" else blue
+    duel_id = f"{int(time.time()*1000)}-{random.randint(100,999)}"
+    lobby["current"] = {"id": duel_id, "blue": blue, "red": red, "attacker": attacker, "defender": defender,
+                        "attacker_color": attacker_color, "defender_color": "red" if attacker_color == "blue" else "blue",
+                        "choices": {}, "deadline": time.time()+10}
+    _teamfight_save()
+    role = "ATTACKER — choose the attack direction" if attacker_color == "blue" else "DEFENDER — choose the dodge direction"
+    other_role = "DEFENDER — choose the dodge direction" if attacker_color == "blue" else "ATTACKER — choose the attack direction"
+    await context.bot.send_message(chat_id,
+        f"🥊 ROUND {rnd}\n🔵 {lobby['current']['blue']['name']} vs 🔴 {lobby['current']['red']['name']}\n\n"
+        f"{attacker['name']}: {role}\n{defender['name']}: {other_role}\n\nBoth players have 10 seconds. Your choice is private and will not be shown in the group.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬆️ UP", callback_data=f"tfmove:{duel_id}:up"), InlineKeyboardButton("⬇️ DOWN", callback_data=f"tfmove:{duel_id}:down")]])
+    )
+
+async def _tf_finish_duel(context, chat_id, lobby):
+    duel = lobby.get("current")
+    if not duel or duel.get("resolved"):
+        return
+    duel["resolved"] = True
+    a, d = duel["attacker"], duel["defender"]
+    ac, dc = duel["choices"].get(str(a["id"])), duel["choices"].get(str(d["id"]))
+    winner = None
+    if ac and not dc:
+        winner = a
+        why = f"{d['name']} did not choose in time."
+    elif dc and not ac:
+        winner = d
+        why = f"{a['name']} did not choose in time."
+    elif not ac and not dc:
+        why = "Neither player chose within 10 seconds. This duel is a draw."
+    elif ac == dc:
+        winner = a
+        why = f"Same direction ({ac.upper()}) — the attack connected!"
+    else:
+        winner = d
+        why = f"Different directions — the defender dodged successfully!"
+    if winner:
+        winning_color = duel["attacker_color"] if winner["id"] == a["id"] else duel["defender_color"]
+        lobby["team_score"][winning_color] += 1
+        lobby["history"].append({"blue_id": duel["blue"]["id"], "red_id": duel["red"]["id"], "winner_id": winner["id"], "winner_color": winning_color})
+        result = f"🏆 Duel winner: {winner['name']} ({winning_color.upper()} TEAM)."
+    else:
+        lobby["history"].append({"blue_id": duel["blue"]["id"], "red_id": duel["red"]["id"], "winner_id": None, "winner_color": None})
+        result = "No point awarded."
+    # Choose the matching one of the eight configured animations.
+    attacker_color = duel["attacker_color"]
+    attacker_dir = ac or "up"
+    defender_dir = dc or ("down" if attacker_dir == "up" else "up")
+    idx = next(i for i,s in enumerate(TEAMFIGHT_STATES) if s[0] == attacker_color and s[1] == attacker_dir and s[2] == duel["defender_color"] and s[3] == defender_dir)
+    _teamfight_save()
+    await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=f"{why}\n{result}")
+    if int(lobby["round"]) < 2:
+        lobby["round"] = 2
+        _teamfight_save()
+        return await _tf_begin_round(context, chat_id, lobby)
+    if int(lobby["round"]) == 2:
+        scores = lobby["team_score"]
+        if scores["blue"] != scores["red"]:
+            return await _tf_end_match(context, chat_id, lobby, "blue" if scores["blue"] > scores["red"] else "red")
+        # Decider is the winners of the two previous individual duels.
+        winners = {h["winner_color"]: h for h in lobby["history"] if h.get("winner_id") is not None}
+        if "blue" not in winners or "red" not in winners:
+            return await _tf_end_match(context, chat_id, lobby, None)
+        blue_player = next(p for p in lobby["blue"] if p["id"] == winners["blue"]["winner_id"])
+        red_player = next(p for p in lobby["red"] if p["id"] == winners["red"]["winner_id"])
+        lobby["round"] = 3
+        lobby["round3_pair"] = [blue_player, red_player]
+        _teamfight_save()
+        await context.bot.send_message(chat_id, f"⚖️ Match tied {scores['blue']}–{scores['red']}! The two individual duel winners face each other: {blue_player['name']} (Blue) vs {red_player['name']} (Red).")
+        return await _tf_begin_round(context, chat_id, lobby)
+    # Third duel decides the match.
+    if winner:
+        winning_color = "blue" if winner["id"] == duel["blue"]["id"] else "red"
+        return await _tf_end_match(context, chat_id, lobby, winning_color)
+    return await _tf_end_match(context, chat_id, lobby, None)
+
+async def _tf_end_match(context, chat_id, lobby, winner_color):
+    if winner_color:
+        loser_color = "red" if winner_color == "blue" else "blue"
+        for p in lobby[winner_color]:
+            await _aura_apply_score(context, chat_id, p["id"], 200, "TEAM-UP FIGHT victory")
+        for p in lobby[loser_color]:
+            await _aura_apply_score(context, chat_id, p["id"], -200, "TEAM-UP FIGHT defeat")
+        text = f"🏆 {winner_color.upper()} TEAM WINS TEAM-UP FIGHT!\nEach winning player: +200 AURA. Each losing player: −200 AURA."
+    else:
+        text = "🤝 TEAM-UP FIGHT ends in a draw. No AURA changes."
+    _tf_group(chat_id)["lobby"] = None
+    _teamfight_save()
+    await context.bot.send_message(chat_id, text)
+
+async def teamfight_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    data = q.data or ""
+    chat = update.effective_chat
+    user = update.effective_user
+    if data.startswith("tfmove:"):
+        parts = data.split(":")
+        if len(parts) != 3 or not chat:
+            return await q.answer("Invalid move.", show_alert=True)
+        lobby = _tf_group(chat.id).get("lobby")
+        duel = lobby.get("current") if lobby and lobby.get("status") == "match" else None
+        if not duel or duel.get("id") != parts[1] or time.time() > float(duel.get("deadline", 0)):
+            return await q.answer("Time is up or this duel has ended.", show_alert=True)
+        if user.id not in (duel["attacker"]["id"], duel["defender"]["id"]):
+            return await q.answer("Only the two fighters can choose.", show_alert=True)
+        if str(user.id) in duel["choices"]:
+            return await q.answer("Your move is already locked.", show_alert=True)
+        if parts[2] not in ("up", "down"):
+            return await q.answer("Invalid direction.", show_alert=True)
+        duel["choices"][str(user.id)] = parts[2]
+        _teamfight_save()
+        await q.answer("Your move has been registered privately.")
+        if len(duel["choices"]) == 2:
+            await _tf_finish_duel(context, chat.id, lobby)
+        return
+    if not chat or chat.type not in ("group", "supergroup"):
+        return await q.answer("Use this button in the group.", show_alert=True)
+    lobby = _tf_group(chat.id).get("lobby")
+    if not lobby:
+        return await q.answer("There is no active TEAM-UP FIGHT lobby.", show_alert=True)
+    if data == "tf:join":
+        if lobby.get("status") != "joining":
+            return await q.answer("The joining phase has ended.", show_alert=True)
+        if not _ap(chat.id, user.id).get("joined"):
+            return await q.answer("Join AURA first with /join.", show_alert=True)
+        if any(int(p["id"]) == user.id for p in lobby["players"]):
+            return await q.answer("You are already in this lobby.", show_alert=True)
+        if len(lobby["players"]) >= 4:
+            return await q.answer("The lobby is full.", show_alert=True)
+        try:
+            member = await context.bot.get_chat_member(chat.id, user.id)
+            name = member.user.full_name
+        except Exception:
+            name = user.full_name
+        lobby["players"].append({"id": user.id, "name": name})
+        _teamfight_save()
+        await q.answer("You joined TEAM-UP FIGHT.")
+        await context.bot.send_message(chat.id, f"{name} joined ({len(lobby['players'])}/4).")
+        if len(lobby["players"]) == 4:
+            await _tf_begin_pairing(context, chat.id, lobby)
+        return
+    if data.startswith("tf:pick:"):
+        if lobby.get("status") != "choose_partner" or int(lobby.get("chooser", 0)) != user.id:
+            return await q.answer("You cannot choose a teammate now.", show_alert=True)
+        try: partner_id = int(data.rsplit(":",1)[1])
+        except ValueError: return await q.answer("Invalid player.", show_alert=True)
+        if partner_id not in lobby.get("partner_candidates", []):
+            return await q.answer("That player is not available.", show_alert=True)
+        lobby["pending_pair"] = [user.id, partner_id]
+        lobby["status"] = "confirm_partner"
+        _teamfight_save()
+        partner = next(p for p in lobby["players"] if p["id"] == partner_id)
+        await q.answer("Teammate request sent.")
+        return await context.bot.send_message(chat.id, f"{partner['name']}, {user.full_name} chose you as teammate. Confirm?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirm teammate", callback_data="tf:confirm_partner"), InlineKeyboardButton("❌ Decline", callback_data="tf:decline_partner")]]))
+    if data in ("tf:confirm_partner", "tf:decline_partner"):
+        pair = lobby.get("pending_pair") or []
+        if lobby.get("status") != "confirm_partner" or len(pair) != 2 or user.id != pair[1]:
+            return await q.answer("This confirmation is not for you.", show_alert=True)
+        await q.answer()
+        if data.endswith("decline_partner"):
+            lobby["status"] = "choose_partner"
+            lobby.pop("pending_pair", None)
+            _teamfight_save()
+            rows = [[InlineKeyboardButton(p["name"], callback_data=f"tf:pick:{p['id']}")] for p in lobby["players"] if p["id"] != pair[0]]
+            return await context.bot.send_message(chat.id, "The teammate request was declined. Choose another player.", reply_markup=InlineKeyboardMarkup(rows))
+        remaining = [p for p in lobby["players"] if p["id"] not in pair]
+        if len(remaining) != 2:
+            _tf_group(chat.id)["lobby"] = None
+            _teamfight_save()
+            return await context.bot.send_message(chat.id, "Could not finalize teams. Lobby cancelled.")
+        lobby["status"] = "confirm_remaining"
+        lobby["first_pair"] = pair
+        lobby["remaining_pair"] = [p["id"] for p in remaining]
+        _teamfight_save()
+        return await context.bot.send_message(chat.id,
+            f"{remaining[0]['name']} and {remaining[1]['name']} are the remaining pair. {remaining[0]['name']}, confirm {remaining[1]['name']} as your teammate.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirm teammate", callback_data="tf:confirm_remaining"), InlineKeyboardButton("❌ Cancel", callback_data="tf:decline_remaining")]]))
+    if data in ("tf:confirm_remaining", "tf:decline_remaining"):
+        pair = lobby.get("remaining_pair") or []
+        if lobby.get("status") != "confirm_remaining" or len(pair) != 2 or user.id != pair[0]:
+            return await q.answer("This confirmation is not for you.", show_alert=True)
+        await q.answer()
+        if data == "tf:decline_remaining":
+            _tf_group(chat.id)["lobby"] = None
+            _teamfight_save()
+            return await context.bot.send_message(chat.id, "TEAM-UP FIGHT lobby cancelled because the second team was not confirmed. No quota was consumed.")
+        first_pair = lobby["first_pair"]
+        p1, p2 = [next(p for p in lobby["players"] if p["id"] == pid) for pid in first_pair]
+        remaining = [next(p for p in lobby["players"] if p["id"] == pid) for pid in pair]
+        blue, red = ([p1,p2], remaining) if random.choice([True,False]) else (remaining, [p1,p2])
+        quota = _tf_group(chat.id)["quota"]
+        now = time.time()
+        exhausted = [p["name"] for p in lobby["players"] if len([t for t in quota.get(str(p["id"]),[]) if now-float(t)<86400]) >= 3]
+        if exhausted:
+            _tf_group(chat.id)["lobby"] = None
+            _teamfight_save()
+            return await context.bot.send_message(chat.id, "Lobby cancelled. These players have used all 3 matches in the last 24 hours: " + ", ".join(exhausted))
+        return await _tf_start_match(context, chat.id, lobby, blue, red)
+    return await q.answer("Unknown action.", show_alert=True)
+
+async def teamfight_timeout_tick(context: ContextTypes.DEFAULT_TYPE):
+    now = time.time()
+    for chat_id, group in list(TEAMFIGHT_CONFIG.get("groups", {}).items()):
+        lobby = group.get("lobby")
+        duel = lobby.get("current") if lobby and lobby.get("status") == "match" else None
+        if duel and not duel.get("resolved") and now >= float(duel.get("deadline", 0)):
+            try:
+                await _tf_finish_duel(context, int(chat_id), lobby)
+            except Exception as exc:
+                print(f"TEAM-UP FIGHT timeout error: {exc}")
+
+# ======================= END TEAM-UP FIGHT =======================
+
+
 def register_aura_handlers(app):
     # AURA commands are group-only and have one canonical spelling each.
     app.add_handler(CommandHandler("aura_start", aura_start), group=-1)
@@ -3804,6 +4183,10 @@ def register_aura_handlers(app):
     app.add_handler(CallbackQueryHandler(roulette_setup_callback, pattern=r"^roulette_setup:"), group=-1)
     app.add_handler(CallbackQueryHandler(roulette_edit_callback, pattern=r"^roulette_edit:"), group=-1)
     app.add_handler(MessageHandler(filters.ANIMATION, roulette_setup_animation), group=-1)
+    app.add_handler(CommandHandler("teamfight_setup", teamfight_setup), group=-1)
+    app.add_handler(CommandHandler("teamupfight", teamfight_start), group=-1)
+    app.add_handler(CallbackQueryHandler(teamfight_setup_callback, pattern=r"^tfsetup:"), group=-1)
+    app.add_handler(CallbackQueryHandler(teamfight_callback, pattern=r"^(tf:|tfmove:)"), group=-1)
 
 # ===================== END AURA GAME ADD-ON =====================
 
@@ -3842,6 +4225,7 @@ def main():
         first=30,
         job_kwargs={"misfire_grace_time": None}
     )
+    app.job_queue.run_repeating(teamfight_timeout_tick, interval=1, first=1, job_kwargs={"misfire_grace_time": None})
     print("Bot started...")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
