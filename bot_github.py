@@ -2444,6 +2444,7 @@ def _aura_load():
     return state
 
 AURA = _aura_load()
+AURA.setdefault("weekly_bomb_schedule", {})
 
 def _aura_save():
     tmp=AURA_FILE+".tmp"
@@ -2473,6 +2474,8 @@ def _ag(chat_id):
     group.setdefault("bomb_target", None)
     group.setdefault("bomb_amount", None)
     group.setdefault("roulette_pending", [])
+    group.setdefault("roulette_cycle", {})
+    group.setdefault("weekly_bomb_event", {})
     return group
 def _ap(chat_id, user_id):
     g = _ag(chat_id)
@@ -2617,6 +2620,16 @@ async def aura_publish_commands(app):
         for pending in group.get("roulette_pending", []):
             data = {"chat_id": int(gid), "spin_id": str(pending.get("spin_id"))}
             app.job_queue.run_once(roulette_reveal, 0, data=data)
+
+    # First weekly bombing event starts one hour after this release's first startup.
+    schedule = AURA.setdefault("weekly_bomb_schedule", {})
+    if not schedule.get("next_start"):
+        schedule["next_start"] = now + 3600
+        schedule["event_id"] = int(schedule["next_start"])
+        schedule["announcement_sent_for"] = None
+        _aura_save()
+    app.job_queue.run_repeating(weekly_bomb_tick, interval=30, first=5,
+                                job_kwargs={"misfire_grace_time": None})
 
 async def aura_invite_reward(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.effective_message; chat=update.effective_chat; inviter=update.effective_user
@@ -3476,7 +3489,7 @@ async def roulette_reveal(context: ContextTypes.DEFAULT_TYPE):
         f"🎰 ROULETTE RESULT for {html_escape(record['name'])}: <b>{ROULETTE_LABELS[record['result']]}</b>\n"
         f"AURA change: <b>{int(record['delta']):+,} AURA</b>\n"
         f"New balance: <b>{int(record['score']):,} AURA</b>\n"
-        + ("Free daily spin" if record.get("free") else "Spin fee: 50 AURA")
+        + ("Free first spin" if record.get("free") else f"Spin fee: {int(record.get('fee', 0))} AURA")
     )
     try:
         await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_to_message_id=int(record["animation_message_id"]))
@@ -3511,13 +3524,23 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await msg.reply_text("The roulette has not been configured and confirmed by the bot owner yet.")
 
     now = time.time()
-    free_spins = group.setdefault("roulette_free_spins", {})
-    last_free = float(free_spins.get(str(user.id), 0) or 0)
-    free = (now - last_free) >= 86400
+    cycles = group.setdefault("roulette_cycle", {})
+    cycle = cycles.setdefault(str(user.id), {"started_at": 0, "spins": 0})
+    started_at = float(cycle.get("started_at", 0) or 0)
+    if not started_at or now - started_at >= 86400:
+        cycle = {"started_at": now, "spins": 0}
+        cycles[str(user.id)] = cycle
+    spin_number = int(cycle.get("spins", 0) or 0)
+    fees = [0, 50, 150, 300, 1000]
+    if spin_number >= len(fees):
+        remaining = max(0, int(86400 - (now - float(cycle["started_at"]))))
+        hours, minutes = divmod(remaining // 60, 60)
+        return await msg.reply_text(f"Daily roulette limit reached. Try again in {hours}h {minutes}m.")
+    fee = fees[spin_number]
     old_score = int(profile.get("score", 0))
-    fee = 0 if free else 50
-    if not free and old_score < 50:
-        return await msg.reply_text("Not enough AURA. You need at least 50 AURA for another spin. Your balance has not changed.")
+    if fee and old_score < fee:
+        return await msg.reply_text(f"Not enough AURA. This spin costs {fee} AURA. Your balance has not changed.")
+    free = (spin_number == 0)
     base_score = old_score - fee
     result = random.choice(ROULETTE_RESULTS)  # uniform: exactly 1/8 per result
     if result == "x8": new_score = base_score * 8
@@ -3536,8 +3559,7 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "reason": f"AURA roulette {ROULETTE_LABELS[result]}" + (" (paid spin: 50 AURA fee)" if fee else " (free spin)"),
         "actor": user.id
     })
-    if free:
-        free_spins[str(user.id)] = now
+    cycle["spins"] = spin_number + 1
     _aura_save()
     if profile["score"] <= -100000:
         try:
@@ -3556,7 +3578,7 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pending = group.setdefault("roulette_pending", [])
         pending.append({
             "spin_id": spin_id, "user_id": user.id, "name": user.full_name,
-            "result": result, "delta": delta, "score": new_score, "free": free,
+            "result": result, "delta": delta, "score": new_score, "free": free, "fee": fee,
             "animation_message_id": animation_message.message_id,
         })
         _aura_save()
@@ -3568,6 +3590,175 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         # Score is persisted even if Telegram rejects the animation; reveal the result immediately.
         await msg.reply_text(f"Roulette result: {ROULETTE_LABELS[result]}. The animation could not be sent: {exc}")
+
+# ===================== WEEKLY BOMBING DAY =====================
+WEEKLY_BOMB_SECONDS = 7 * 86400
+WEEKLY_BOMB_WINDOW = 24 * 3600
+
+async def _weekly_bomb_announce(context, chat_id, text, keyboard=None):
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
+    except Exception as exc:
+        print(f"Weekly bombing announcement failed for {chat_id}: {exc}")
+
+async def weekly_bomb_tick(context: ContextTypes.DEFAULT_TYPE):
+    now = time.time()
+    schedule = AURA.setdefault("weekly_bomb_schedule", {})
+    next_start = float(schedule.get("next_start", 0) or 0)
+    if not next_start:
+        schedule["next_start"] = now + 3600
+        schedule["event_id"] = int(schedule["next_start"])
+        schedule["announcement_sent_for"] = None
+        _aura_save()
+        return
+
+    # Send the next week's notice exactly 24 hours before the event.
+    event_id = int(schedule.get("event_id", next_start))
+    announced = schedule.get("announcement_sent_for")
+    if schedule.get("last_started_event") is not None and next_start - 86400 <= now < next_start and announced != event_id:
+        for gid, group in list(AURA.get("groups", {}).items()):
+            if group.get("enabled"):
+                await _weekly_bomb_announce(context, int(gid),
+                    "💣 WEEKLY BOMBING DAY\nTomorrow the bombing event begins. Every registered AURA player will receive one bomb.")
+        schedule["announcement_sent_for"] = event_id
+        _aura_save()
+
+    # First deployment notice: one hour after installation, not one day before.
+    if next_start - now <= 3600 and announced != event_id and event_id == int(next_start):
+        # This branch also handles the first hour notice. Later weeks use the 24h notice above.
+        if not schedule.get("first_release_notice_sent"):
+            for gid, group in list(AURA.get("groups", {}).items()):
+                if group.get("enabled"):
+                    await _weekly_bomb_announce(context, int(gid),
+                        "💣 WEEKLY BOMBING DAY\nThe first event starts in one hour! Every registered AURA player will receive one bomb.")
+            schedule["first_release_notice_sent"] = True
+            _aura_save()
+
+    if now >= next_start:
+        for gid, group in list(AURA.get("groups", {}).items()):
+            if not group.get("enabled"):
+                continue
+            players = group.get("players", {})
+            participants = {uid: {"used": False} for uid, player in players.items() if player.get("joined")}
+            event = {"event_id": event_id, "started_at": next_start,
+                     "ends_at": next_start + WEEKLY_BOMB_WINDOW,
+                     "participants": participants, "closed": False}
+            group["weekly_bomb_event"] = event
+            if participants:
+                rows = []
+                for uid, player in players.items():
+                    if player.get("joined"):
+                        try:
+                            member = await context.bot.get_chat_member(int(gid), int(uid))
+                            name = member.user.full_name
+                        except Exception:
+                            name = f"Player {uid}"
+                        rows.append(InlineKeyboardButton(name[:60], callback_data=f"wbomb:{event_id}:{uid}"))
+                keyboard_rows = [rows[i:i+2] for i in range(0, len(rows), 2)]
+                keyboard_rows.append([InlineKeyboardButton("🎲 Random Target", callback_data=f"wbomb:{event_id}:random")])
+                keyboard = InlineKeyboardMarkup(keyboard_rows)
+                await _weekly_bomb_announce(context, int(gid),
+                    "💣 BOMBING DAY IS LIVE!\nYou have 24 hours to use your bomb. Tap a player's name, or choose Random Target. Each player can use one bomb; players can be targeted multiple times.", keyboard)
+            else:
+                await _weekly_bomb_announce(context, int(gid), "💣 BOMBING DAY is live, but there are no registered players.")
+        schedule["last_started_event"] = event_id
+        schedule["next_start"] = next_start + WEEKLY_BOMB_SECONDS
+        schedule["event_id"] = int(schedule["next_start"])
+        schedule["announcement_sent_for"] = None
+        schedule["first_release_notice_sent"] = True
+        _aura_save()
+
+    # At the 24-hour deadline, unused bombs explode on their owners.
+    for gid, group in list(AURA.get("groups", {}).items()):
+        event = group.get("weekly_bomb_event") or {}
+        if not event or event.get("closed") or now < float(event.get("ends_at", 0) or 0):
+            continue
+        for uid, status in list(event.get("participants", {}).items()):
+            if status.get("used"):
+                continue
+            amount = -random.randint(200, 800)
+            player = _ap(int(gid), int(uid))
+            player["score"] = int(player.get("score", 0)) + amount
+            player.setdefault("history", []).append({"time": now, "amount": amount,
+                "reason": "Unused weekly bomb exploded on its owner", "actor": None})
+            if player["score"] <= -100000:
+                try:
+                    member_status = await context.bot.get_chat_member(int(gid), int(uid))
+                    if member_status.status not in ("creator", "administrator"):
+                        await context.bot.ban_chat_member(int(gid), int(uid), until_date=int(now + 86400))
+                except Exception as exc:
+                    print(f"Weekly bomb auto-ban failed for {gid}/{uid}: {exc}")
+            status["used"] = True
+            status["self_exploded"] = True
+            try:
+                member = await context.bot.get_chat_member(int(gid), int(uid))
+                name = member.user.full_name
+            except Exception:
+                name = f"Player {uid}"
+            await _weekly_bomb_announce(context, int(gid),
+                f"💥 {html_escape(name)} did not use their bomb. It exploded on them!\nAURA lost: {abs(amount)}")
+        event["closed"] = True
+        _aura_save()
+
+async def weekly_bomb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    chat = update.effective_chat
+    actor = update.effective_user
+    if not chat or chat.type not in ("group", "supergroup") or not actor:
+        return
+    group = _ag(chat.id)
+    event = group.get("weekly_bomb_event") or {}
+    try:
+        event_id = int(query.data.split(":", 2)[1])
+        target_token = query.data.split(":", 2)[2]
+    except Exception:
+        return await query.answer("Invalid bomb selection.", show_alert=True)
+    if event.get("closed") or int(event.get("event_id", 0) or 0) != event_id or time.time() >= float(event.get("ends_at", 0) or 0):
+        return await query.answer("This bombing event has ended.", show_alert=True)
+    participants = event.get("participants", {})
+    actor_status = participants.get(str(actor.id))
+    if not actor_status:
+        return await query.answer("You did not have a bomb in this event.", show_alert=True)
+    if actor_status.get("used"):
+        return await query.answer("You have already used your bomb.", show_alert=True)
+    available = [uid for uid in participants if uid != str(actor.id)]
+    if target_token == "random":
+        if not available:
+            return await query.answer("There is no other eligible target.", show_alert=True)
+        target_id = int(random.choice(available))
+    else:
+        target_id = int(target_token)
+        if str(target_id) not in participants:
+            return await query.answer("That player is not part of this event.", show_alert=True)
+        if target_id == actor.id:
+            return await query.answer("Choose another player. Unused bombs explode on their owner.", show_alert=True)
+    amount = -random.randint(200, 800)
+    target = _ap(chat.id, target_id)
+    target["score"] = int(target.get("score", 0)) + amount
+    target.setdefault("history", []).append({"time": time.time(), "amount": amount,
+        "reason": f"Weekly bomb used by {actor.full_name}", "actor": actor.id})
+    if target["score"] <= -100000:
+        try:
+            member_status = await context.bot.get_chat_member(chat.id, target_id)
+            if member_status.status not in ("creator", "administrator"):
+                await context.bot.ban_chat_member(chat.id, target_id, until_date=int(time.time() + 86400))
+        except Exception as exc:
+            print(f"Weekly bomb auto-ban failed for {chat.id}/{target_id}: {exc}")
+    actor_status["used"] = True
+    actor_status["target_id"] = target_id
+    actor_status["amount"] = amount
+    _aura_save()
+    await query.answer("Bomb activated!")
+    try:
+        member = await context.bot.get_chat_member(chat.id, target_id)
+        target_name = member.user.full_name
+    except Exception:
+        target_name = f"Player {target_id}"
+    await context.bot.send_message(chat_id=chat.id,
+        text=f"💣 {html_escape(actor.full_name)} used a bomb against {html_escape(target_name)}!\n💥 {html_escape(target_name)} lost {abs(amount)} AURA.\nNew balance: {int(target['score']):,} AURA",
+        parse_mode="HTML")
+
+# ===================== END WEEKLY BOMBING DAY =====================
 
 # ===================== END AURA ROULETTE =====================
 
@@ -3609,6 +3800,7 @@ def register_aura_handlers(app):
     app.add_handler(CommandHandler("roulette_setup", roulette_setup), group=-1)
     app.add_handler(CommandHandler("roulette_edit", roulette_edit), group=-1)
     app.add_handler(CommandHandler("roulette", aura_roulette), group=-1)
+    app.add_handler(CallbackQueryHandler(weekly_bomb_callback, pattern=r"^wbomb:"), group=-1)
     app.add_handler(CallbackQueryHandler(roulette_setup_callback, pattern=r"^roulette_setup:"), group=-1)
     app.add_handler(CallbackQueryHandler(roulette_edit_callback, pattern=r"^roulette_edit:"), group=-1)
     app.add_handler(MessageHandler(filters.ANIMATION, roulette_setup_animation), group=-1)
