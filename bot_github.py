@@ -4169,18 +4169,18 @@ def _gift_keyboard(rows):
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data) for label, data in row] for row in rows])
 
 async def manual_aura_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_chat or update.effective_chat.type != "private" or not await _gift_owner(update): return
+    if not update.effective_chat or update.effective_chat.type != "private" or not _gift_owner(update): return
     AURA["manual_adjustment_enabled"] = True; _aura_save()
     await update.effective_message.reply_text("Manual Aura adjustment enabled.")
 
 async def manual_aura_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_chat or update.effective_chat.type != "private" or not await _gift_owner(update): return
+    if not update.effective_chat or update.effective_chat.type != "private" or not _gift_owner(update): return
     AURA["manual_adjustment_enabled"] = False; _aura_save()
     await update.effective_message.reply_text("Manual Aura adjustment disabled.")
 
 async def giftbox_start_phrase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, chat = update.effective_message, update.effective_chat
-    if not msg or not chat or chat.type != "private" or not await _gift_owner(update):
+    if not msg or not chat or chat.type != "private" or not _gift_owner(update):
         return
     if (msg.text or "").strip() != "ارسال جعبه کادو به بازیکنان":
         return
@@ -4190,7 +4190,7 @@ async def giftbox_start_phrase(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def gift_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if not msg or not chat or chat.type != "private" or not user or not await _gift_owner(update):
+    if not msg or not chat or chat.type != "private" or not user or not _gift_owner(update):
         return
     text_value = (msg.text or "").strip()
     if text_value == "ارسال جعبه کادو به بازیکنان":
@@ -4251,7 +4251,7 @@ async def _mass_target_prompt(msg, md, context):
     await msg.reply_text("Choose the target group(s).", reply_markup=_gift_keyboard(rows))
 
 async def mass_gift_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_chat or update.effective_chat.type != "private" or not await _gift_owner(update): return
+    if not update.effective_chat or update.effective_chat.type != "private" or not _gift_owner(update): return
     GIFT_STATE["mass_drafts"][str(update.effective_user.id)] = {"owner_id": update.effective_user.id, "step": "reward_type"}
     _gift_save()
     await update.effective_message.reply_text("Choose the reward for every registered player.", reply_markup=_gift_keyboard([[('AURA points','mg:type:aura'),('Roulette credits','mg:type:roulette')],[('Standard bombs','mg:type:bomb'),('Super bombs','mg:type:superbomb')],[('Theft cards','mg:type:theft'),('Cancel','mg:cancel')]]))
