@@ -3208,6 +3208,8 @@ async def aura_owner_score(update:Update,context:ContextTypes.DEFAULT_TYPE):
     m=re.fullmatch(r"([+-])Aura(\d+)",msg.text or "",re.I)
     if not m: return
     if not await _aura_group_owner(update,context) and not await _aura_owner(update): return
+    if not AURA.get("manual_adjustment_enabled", True):
+        return await msg.reply_text("This feature is currently unavailable.")
     target=msg.reply_to_message.from_user
     if not target: return
     amount=int(m.group(2))*(1 if m.group(1)=="+" else -1); p=_ap(chat.id,update.effective_user.id); key="owner_add" if amount>0 else "owner_sub"; day=_aura_day(); used=p.setdefault(key,{})
@@ -3534,13 +3536,18 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cycle = {"started_at": now, "spins": 0}
         cycles[str(user.id)] = cycle
     spin_number = int(cycle.get("spins", 0) or 0)
+    profile.setdefault("gift_inventory", {"bomb": 0, "superbomb": 0, "theft": {}, "roulette": 0})
+    gift_credits = int(profile["gift_inventory"].get("roulette", 0))
+    use_gift_credit = spin_number > 0 and gift_credits > 0
     fees = [0, 50, 150, 300, 1000]
-    if spin_number >= len(fees):
+    if spin_number >= len(fees) and not use_gift_credit:
         remaining = max(0, int(86400 - (now - float(cycle["started_at"]))))
         hours, minutes = divmod(remaining // 60, 60)
         return await msg.reply_text(f"Daily roulette limit reached. Try again in {hours}h {minutes}m.")
-    fee = fees[spin_number]
+    fee = 0 if use_gift_credit else fees[spin_number]
     old_score = int(profile.get("score", 0))
+    if use_gift_credit:
+        profile["gift_inventory"]["roulette"] = gift_credits - 1
     if fee and old_score < fee:
         return await msg.reply_text(f"Not enough AURA. This spin costs {fee} AURA. Your balance has not changed.")
     free = (spin_number == 0)
@@ -3562,7 +3569,8 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "reason": f"AURA roulette {ROULETTE_LABELS[result]}" + (" (paid spin: 50 AURA fee)" if fee else " (free spin)"),
         "actor": user.id
     })
-    cycle["spins"] = spin_number + 1
+    if not use_gift_credit:
+        cycle["spins"] = spin_number + 1
     _aura_save()
     if profile["score"] <= -100000:
         try:
@@ -4142,8 +4150,312 @@ async def teamfight_timeout_tick(context: ContextTypes.DEFAULT_TYPE):
 # ======================= END TEAM-UP FIGHT =======================
 
 
+
+# ======================= OWNER CONTROLS & GIFT SYSTEMS =======================
+GIFT_STATE_FILE = persistent_file("aura_gift_system.json")
+GIFT_STATE = _load_json_dict(GIFT_STATE_FILE, {"campaigns": {}, "mass_drafts": {}, "box_draft": None, "next_id": 1})
+GIFT_STATE.setdefault("campaigns", {})
+GIFT_STATE.setdefault("mass_drafts", {})
+GIFT_STATE.setdefault("box_draft", None)
+GIFT_STATE.setdefault("next_id", 1)
+
+def _gift_save():
+    _save_json(GIFT_STATE_FILE, GIFT_STATE)
+
+def _gift_owner(update):
+    return bool(update.effective_user and (update.effective_user.username or "").lower() in [x.lower() for x in VIP_USERS])
+
+def _gift_keyboard(rows):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data) for label, data in row] for row in rows])
+
+async def manual_aura_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or update.effective_chat.type != "private" or not await _gift_owner(update): return
+    AURA["manual_adjustment_enabled"] = True; _aura_save()
+    await update.effective_message.reply_text("Manual Aura adjustment enabled.")
+
+async def manual_aura_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or update.effective_chat.type != "private" or not await _gift_owner(update): return
+    AURA["manual_adjustment_enabled"] = False; _aura_save()
+    await update.effective_message.reply_text("Manual Aura adjustment disabled.")
+
+async def giftbox_start_phrase(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if not msg or not chat or chat.type != "private" or not await _gift_owner(update):
+        return
+    if (msg.text or "").strip() != "ارسال جعبه کادو به بازیکنان":
+        return
+    GIFT_STATE["box_draft"] = {"owner_id": update.effective_user.id, "step": "occasion"}
+    _gift_save()
+    await msg.reply_text("Enter the gift-box title / occasion (for example: New Year Gift).")
+
+async def gift_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or chat.type != "private" or not user or not await _gift_owner(update):
+        return
+    text_value = (msg.text or "").strip()
+    if text_value == "ارسال جعبه کادو به بازیکنان":
+        return
+    draft = GIFT_STATE.get("box_draft")
+    if draft and int(draft.get("owner_id", 0)) == user.id and draft.get("step") == "occasion" and text_value:
+        draft["occasion"] = text_value[:100]
+        draft["step"] = "caption"
+        return await msg.reply_text("Now enter the caption that will appear under the gift-box title.")
+    if draft and int(draft.get("owner_id", 0)) == user.id and draft.get("step") == "caption" and text_value:
+        draft["caption"] = text_value[:1000]
+        draft["step"] = "target"
+        active = [(gid, g) for gid, g in AURA.get("groups", {}).items() if g.get("enabled")]
+        rows = [[("All active AURA groups", "gb:all")]]
+        for gid, group in active[:50]:
+            try: group_title = (await context.bot.get_chat(int(gid))).title or gid
+            except Exception: group_title = gid
+            rows.append([(str(group_title)[:50], f"gb:group:{gid}")])
+        rows.append([("Cancel", "gb:cancel")])
+        return await msg.reply_text("Where should the gift boxes be sent?", reply_markup=_gift_keyboard(rows))
+
+    md = GIFT_STATE.get("mass_drafts", {}).get(str(user.id))
+    if not md:
+        return
+    step = md.get("step")
+    if step == "reward_value" and text_value:
+        try: value = int(text_value.replace(",", ""))
+        except ValueError: return await msg.reply_text("Please enter a whole number.")
+        if value <= 0 or value > 1000000: return await msg.reply_text("Enter a value between 1 and 1,000,000.")
+        md["value"] = value; md["step"] = "occasion"
+        return await msg.reply_text("Enter the occasion / title.")
+    if step == "occasion" and text_value:
+        md["occasion"] = text_value[:100]; md["step"] = "media_choice"
+        return await msg.reply_text("Choose announcement content.", reply_markup=_gift_keyboard([[('Text only','mg:media:text'),('Photo','mg:media:photo')],[('GIF','mg:media:animation'),('Video','mg:media:video')],[('Cancel','mg:cancel')]]))
+    if step == "caption" and text_value:
+        md["caption"] = text_value[:1000]; md["step"] = "target"
+        return await _mass_target_prompt(msg, md, context)
+    if step == "text_content" and text_value:
+        md["caption"] = text_value[:1000]; md["step"] = "target"
+        return await _mass_target_prompt(msg, md, context)
+    if step == "media_upload":
+        file_id = None
+        if md.get("media_type") == "photo" and msg.photo: file_id = msg.photo[-1].file_id
+        elif md.get("media_type") == "animation" and msg.animation: file_id = msg.animation.file_id
+        elif md.get("media_type") == "video" and msg.video: file_id = msg.video.file_id
+        if not file_id: return await msg.reply_text("Please send the selected media type, or use /mass_gift to restart.")
+        md["file_id"] = file_id; md["step"] = "caption"
+        return await msg.reply_text("Media received. Now send the caption text.")
+
+async def _mass_target_prompt(msg, md, context):
+    active = [(gid, g) for gid, g in AURA.get("groups", {}).items() if g.get("enabled")]
+    rows = [[("All active AURA groups", "mg:target:all")]]
+    for gid, group in active[:50]:
+        try: group_title = (await context.bot.get_chat(int(gid))).title or gid
+        except Exception: group_title = gid
+        rows.append([(str(group_title)[:50], f"mg:target:{gid}")])
+    rows.append([("Cancel", "mg:cancel")])
+    await msg.reply_text("Choose the target group(s).", reply_markup=_gift_keyboard(rows))
+
+async def mass_gift_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or update.effective_chat.type != "private" or not await _gift_owner(update): return
+    GIFT_STATE["mass_drafts"][str(update.effective_user.id)] = {"owner_id": update.effective_user.id, "step": "reward_type"}
+    _gift_save()
+    await update.effective_message.reply_text("Choose the reward for every registered player.", reply_markup=_gift_keyboard([[('AURA points','mg:type:aura'),('Roulette credits','mg:type:roulette')],[('Standard bombs','mg:type:bomb'),('Super bombs','mg:type:superbomb')],[('Theft cards','mg:type:theft'),('Cancel','mg:cancel')]]))
+
+async def gift_media_send(context, chat_id, media_type, file_id, caption, keyboard=None):
+    if media_type == "photo": return await context.bot.send_photo(chat_id, file_id, caption=caption, reply_markup=keyboard)
+    if media_type == "animation": return await context.bot.send_animation(chat_id, file_id, caption=caption, reply_markup=keyboard)
+    if media_type == "video": return await context.bot.send_video(chat_id, file_id, caption=caption, reply_markup=keyboard)
+    return await context.bot.send_message(chat_id, caption, reply_markup=keyboard)
+
+async def _gift_apply_reward(context, chat_id, user_id, reward):
+    profile = _ap(chat_id, user_id)
+    profile.setdefault("gift_inventory", {"bomb": 0, "superbomb": 0, "theft": {}, "roulette": 0})
+    inv = profile["gift_inventory"]
+    kind, value, quantity = reward.get("type"), int(reward.get("value", 0)), int(reward.get("quantity", 1))
+    if kind == "aura":
+        await _aura_apply_score(context, chat_id, user_id, value * quantity, "Mass gift", None)
+    elif kind == "roulette": inv["roulette"] = int(inv.get("roulette", 0)) + value * quantity
+    elif kind in ("bomb", "superbomb"): inv[kind] = int(inv.get(kind, 0)) + value * quantity
+    elif kind == "theft":
+        key = str(value); inv.setdefault("theft", {})[key] = int(inv.setdefault("theft", {}).get(key, 0)) + quantity
+    _aura_save()
+
+async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q: return
+    data = q.data or ""
+    user_id = q.from_user.id
+    if data.startswith("gb:"):
+        draft = GIFT_STATE.get("box_draft")
+        if not draft or int(draft.get("owner_id", 0)) != user_id:
+            return await q.answer("This setup is not yours.", show_alert=True)
+        if data == "gb:cancel":
+            GIFT_STATE["box_draft"] = None; _gift_save(); return await q.edit_message_text("Gift-box setup cancelled.")
+        if data == "gb:all": gids = [gid for gid,g in AURA.get("groups",{}).items() if g.get("enabled")]
+        elif data.startswith("gb:group:"): gids = [data.split(":",2)[2]]
+        else: return await q.answer()
+        if not gids: return await q.answer("No active AURA groups found.", show_alert=True)
+        cid = str(GIFT_STATE["next_id"]); GIFT_STATE["next_id"] += 1
+        GIFT_STATE["campaigns"][cid] = {"kind":"box", "title":draft.get("occasion","Gift Box"), "caption":draft.get("caption", ""), "groups":gids, "claimed":{}, "created":time.time()}
+        GIFT_STATE["box_draft"] = None; _gift_save()
+        keyboard = _gift_keyboard([[('🎁 Receive your gift box', f"box:open:{cid}")]])
+        for gid in gids:
+            try:
+                await context.bot.send_message(int(gid), f"🎁 {html_escape(GIFT_STATE['campaigns'][cid]['title'])}\n{html_escape(GIFT_STATE['campaigns'][cid].get('caption',''))}\nA special gift is waiting for you!", reply_markup=keyboard)
+            except Exception as exc: print(f"Gift box announcement failed for {gid}: {exc}")
+        return await q.edit_message_text(f"Gift boxes activated in {len(gids)} group(s).")
+
+    if data.startswith("mg:"):
+        md = GIFT_STATE.get("mass_drafts", {}).get(str(user_id))
+        if not md or int(md.get("owner_id",0)) != user_id: return await q.answer("No active mass-gift setup.", show_alert=True)
+        if data == "mg:cancel":
+            GIFT_STATE["mass_drafts"].pop(str(user_id),None); _gift_save(); return await q.edit_message_text("Mass gift cancelled.")
+        if data.startswith("mg:type:"):
+            kind=data.split(":",2)[2]; md["type"]=kind; md["step"]="reward_value"
+            if kind == "theft": await q.edit_message_text("Enter the theft-card value: 500, 1000, 5000 or 10000.")
+            elif kind == "superbomb": await q.edit_message_text("Enter the number of super bombs to give each player.")
+            elif kind == "bomb": await q.edit_message_text("Enter the number of standard bombs to give each player.")
+            elif kind == "roulette": await q.edit_message_text("Enter the number of free roulette credits to give each player.")
+            else: await q.edit_message_text("Enter the AURA points to give each player.")
+            return
+        if data.startswith("mg:media:"):
+            media=data.split(":",2)[2]; md["media_type"]=media
+            if media == "text": md["step"]="text_content"; return await q.edit_message_text("Send the announcement text.")
+            md["step"]="media_upload"; return await q.edit_message_text(f"Now send the {media}.")
+        if data.startswith("mg:target:"):
+            target=data.split(":",2)[2]
+            gids=[gid for gid,g in AURA.get("groups",{}).items() if g.get("enabled")] if target=="all" else [target]
+            md["groups"]=gids; md["step"]="confirm"
+            preview=(f"MASS GIFT\nTitle: {md.get('occasion')}\nReward: {md.get('type')} x {md.get('value')}\nGroups: {len(gids)}\nCaption: {md.get('caption','')}")
+            return await q.edit_message_text(preview, reply_markup=_gift_keyboard([[('Confirm and send','mg:confirm'),('Cancel','mg:cancel')]]))
+        if data == "mg:confirm":
+            kind=md.get("type"); value=int(md.get("value",1))
+            if kind == "theft" and value not in (500,1000,5000,10000): return await q.answer("Allowed theft-card values: 500, 1000, 5000, 10000.", show_alert=True)
+            cid=str(GIFT_STATE["next_id"]); GIFT_STATE["next_id"]+=1
+            camp={"kind":"mass", "title":md.get("occasion","Gift"), "groups":md.get("groups",[]), "reward":{"type":kind,"value":value,"quantity":1}, "caption":md.get("caption",""), "media_type":md.get("media_type","text"), "file_id":md.get("file_id"), "applied":{}, "created":time.time()}
+            GIFT_STATE["campaigns"][cid]=camp; GIFT_STATE["mass_drafts"].pop(str(user_id),None); _gift_save()
+            for gid in camp["groups"]:
+                group=_ag(gid)
+                for uid,p in group.get("players",{}).items():
+                    if p.get("joined"):
+                        marker=f"{gid}:{uid}"
+                        if marker not in camp["applied"]:
+                            await _gift_apply_reward(context,int(gid),int(uid),camp["reward"])
+                            camp["applied"][marker]=True
+                            _gift_save()
+                _aura_save(); _gift_save()
+                try:
+                    reward_kind = camp["reward"]["type"]
+                    announcement_keyboard = _gift_keyboard([[('🎁 Use your gift', 'mass:use')]]) if reward_kind in ("bomb", "superbomb", "theft") else None
+                    await gift_media_send(context,int(gid),camp["media_type"],camp.get("file_id"),f"🎁 {camp['title']}\n{camp.get('caption','')}", announcement_keyboard)
+                except Exception as exc: print(f"Mass gift announcement failed for {gid}: {exc}")
+            return await q.edit_message_text("Mass gift confirmed and distributed.")
+
+    if data == "mass:use":
+        chat_id = q.message.chat_id
+        profile = _ap(chat_id, user_id)
+        inv = profile.get("gift_inventory", {})
+        rows = []
+        for kind, label in (("bomb", "Use a standard bomb"), ("superbomb", "Use a super bomb")):
+            if int(inv.get(kind, 0)) > 0:
+                rows.append([(f"{label} ({int(inv[kind])})", f"use:start:{chat_id}:{kind}")])
+        for value, count in inv.get("theft", {}).items():
+            if int(count) > 0:
+                rows.append([(f"Use theft card {int(value):,} ({int(count)})", f"use:start:{chat_id}:theft:{int(value)}")])
+        if not rows:
+            return await q.answer("You have no usable gift items in this group.", show_alert=True)
+        rows.append([("Close", "mass:close")])
+        await q.answer("Opening your gift inventory")
+        return await context.bot.send_message(chat_id, "Choose which gift item to use:", reply_markup=_gift_keyboard(rows))
+    if data == "mass:close":
+        return await q.edit_message_text("Gift inventory menu closed.")
+
+    if data.startswith("box:open:"):
+        cid=data.split(":",2)[2]; camp=GIFT_STATE.get("campaigns",{}).get(cid)
+        if not camp or camp.get("kind")!="box" or str(q.message.chat_id) not in camp.get("groups",[]): return await q.answer("This gift box is unavailable.",show_alert=True)
+        if not _ap(q.message.chat_id,user_id).get("joined"): return await q.answer("Join AURA in this group first.",show_alert=True)
+        marker=f"{q.message.chat_id}:{user_id}"
+        if marker in camp["claimed"]: return await q.answer("You have already opened your gift box.",show_alert=True)
+        prizes=[{"type":"aura","value":100},{"type":"aura","value":200},{"type":"aura","value":400},{"type":"roulette","value":1},{"type":"bomb","value":1},{"type":"bomb","value":3},{"type":"superbomb","value":1}]+[{"type":"theft","value":v} for v in (500,1000,5000,10000)]
+        prize=random.choice(prizes); camp["claimed"][marker]={"prize":prize,"used":0}; _gift_save()
+        await q.answer("Your gift box is open!")
+        name=html_escape(q.from_user.full_name)
+        if prize["type"]=="aura":
+            await _aura_apply_score(context,q.message.chat_id,user_id,prize["value"],"Mystery gift box",None)
+            return await context.bot.send_message(q.message.chat_id, f"🎁 {name}'s gift box opened!\n✨ You received +{prize['value']} AURA.")
+        profile=_ap(q.message.chat_id,user_id); profile.setdefault("gift_inventory",{"bomb":0,"superbomb":0,"theft":{},"roulette":0})
+        inv=profile["gift_inventory"]
+        if prize["type"]=="roulette": inv["roulette"]+=1; _aura_save(); return await context.bot.send_message(q.message.chat_id, f"🎁 {name}'s gift box opened!\n🎡 You received 1 free roulette credit.")
+        if prize["type"] in ("bomb","superbomb"):
+            inv[prize["type"]]+=prize["value"]; _aura_save()
+            return await context.bot.send_message(q.message.chat_id, f"🎁 {name}'s gift box opened!\n💣 You received {prize['value']} {'super bomb(s)' if prize['type']=='superbomb' else 'bomb(s)' }.",reply_markup=_gift_keyboard([[('Continue: choose players',f"use:start:{q.message.chat_id}:{prize['type']}")]]))
+        value=prize["value"]; inv.setdefault("theft",{})[str(value)]=inv["theft"].get(str(value),0)+1; _aura_save()
+        return await context.bot.send_message(q.message.chat_id, f"🎁 {name}'s gift box opened!\n🃏 You received a {value:,} AURA theft card.",reply_markup=_gift_keyboard([[('Continue: choose a player',f"use:start:{q.message.chat_id}:theft:{value}")]]))
+
+    if data.startswith("use:start:"):
+        parts=data.split(":"); gid=int(parts[2]); kind=parts[3]; value=int(parts[4]) if len(parts)>4 else 0
+        if gid!=q.message.chat_id: return await q.answer("Wrong group.",show_alert=True)
+        profile=_ap(gid,user_id); inv=profile.get("gift_inventory",{})
+        if kind=="theft": available=int(inv.get("theft",{}).get(str(value),0)); eligible=[(uid,p) for uid,p in _ag(gid)["players"].items() if p.get("joined") and uid!=str(user_id) and int(p.get("score",0))>=value]
+        else: available=int(inv.get(kind,0)); eligible=[(uid,p) for uid,p in _ag(gid)["players"].items() if p.get("joined") and uid!=str(user_id)]
+        if not available: return await q.answer("You do not have this item anymore.",show_alert=True)
+        if not eligible:
+            if kind == "theft":
+                inv.setdefault("theft", {})[str(value)] = max(0, available - 1); _aura_save()
+                return await q.edit_message_text(f"🃏 No eligible player has {value:,} AURA. Your theft card has been consumed.")
+            return await q.answer("No eligible players are available in this group.",show_alert=True)
+        campid=str(GIFT_STATE.get("next_id", 1)); GIFT_STATE["next_id"] = int(campid) + 1
+        GIFT_STATE.setdefault("uses",{})[campid]={"chat_id":gid,"user_id":user_id,"kind":kind,"value":value,"remaining":3 if kind=="bomb" and available>=3 else 1,"selected":[]}
+        _gift_save(); rows=[]
+        for uid,p in eligible[:70]:
+            try: m=await context.bot.get_chat_member(gid,int(uid)); label=m.user.full_name
+            except Exception: label=f"Player {uid}"
+            rows.append([(label[:55],f"use:target:{campid}:{uid}")])
+        rows.append([("Cancel",f"use:cancel:{campid}")])
+        await q.answer("Choose your target")
+        return await context.bot.send_message(gid, "Choose a different player for each item:",reply_markup=_gift_keyboard(rows))
+
+    if data.startswith("use:cancel:"):
+        GIFT_STATE.get("uses",{}).pop(data.split(":",2)[2],None); _gift_save(); return await q.edit_message_text("Selection cancelled. Your item remains in inventory.")
+    if data.startswith("use:target:"):
+        _,_,use_id,target_s=data.split(":",3); use=GIFT_STATE.get("uses",{}).get(use_id)
+        if not use or int(use["user_id"])!=user_id: return await q.answer("This selection has expired.",show_alert=True)
+        gid=int(use["chat_id"]); target=int(target_s); kind=use["kind"]; value=int(use["value"])
+        if target==user_id or str(target) not in _ag(gid).get("players",{}): return await q.answer("Invalid target.",show_alert=True)
+        profile=_ap(gid,user_id); inv=profile.setdefault("gift_inventory",{"bomb":0,"superbomb":0,"theft":{},"roulette":0})
+        if kind=="theft":
+            target_profile = _ap(gid,target)
+            if int(inv.get("theft",{}).get(str(value),0))<1 or int(target_profile.get("score",0))<value: return await q.answer("Target no longer has enough AURA.",show_alert=True)
+            if _aura_active(target_profile) or _aura_active(profile): return await q.answer("This player cannot participate in score transfers right now.",show_alert=True)
+            inv["theft"][str(value)]-=1
+            await _aura_apply_score(context,gid,target,-value,"Gift theft card",user_id); await _aura_apply_score(context,gid,user_id,value,"Gift theft card",target)
+            await q.answer("Theft card used!")
+            return await q.edit_message_text(f"🃏 {html_escape(q.from_user.full_name)} stole {value:,} AURA from player {target}.")
+        if str(target) in use["selected"]: return await q.answer("Choose a different player.",show_alert=True)
+        if int(inv.get(kind,0))<1: return await q.answer("No items remaining.",show_alert=True)
+        amount=random.randint(800,10000) if kind=="superbomb" else random.randint(200,800)
+        inv[kind]-=1; use["selected"].append(str(target)); use["remaining"]-=1
+        await _aura_apply_score(context,gid,target,-amount,"Gift box bomb",user_id); _aura_save(); _gift_save()
+        try: target_member=await context.bot.get_chat_member(gid,target); target_name=html_escape(target_member.user.full_name)
+        except Exception: target_name=f"Player {target}"
+        if use["remaining"]>0:
+            rows=[]
+            for uid,p in _ag(gid)["players"].items():
+                if p.get("joined") and uid!=str(user_id) and uid not in use["selected"]:
+                    try: m=await context.bot.get_chat_member(gid,int(uid)); label=m.user.full_name
+                    except Exception: label=f"Player {uid}"
+                    rows.append([(label[:55],f"use:target:{use_id}:{uid}")])
+            rows.append([("Finish",f"use:cancel:{use_id}")])
+            return await q.edit_message_text(f"💣 {target_name} lost {amount:,} AURA.\nChoose target {len(use['selected'])+1} of 3.",reply_markup=_gift_keyboard(rows))
+        GIFT_STATE.get("uses",{}).pop(use_id,None); _gift_save()
+        return await q.edit_message_text(f"💣 {target_name} lost {amount:,} AURA.\nAll selected gift bombs have been used.")
+    await q.answer()
+
+# ======================= END OWNER CONTROLS & GIFT SYSTEMS =======================
+
 def register_aura_handlers(app):
     # AURA commands are group-only and have one canonical spelling each.
+    app.add_handler(CommandHandler("manual_aura_on", manual_aura_on), group=-1)
+    app.add_handler(CommandHandler("manual_aura_off", manual_aura_off), group=-1)
+    app.add_handler(CommandHandler("mass_gift", mass_gift_start), group=-1)
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"^ارسال جعبه کادو به بازیکنان$"), giftbox_start_phrase), group=-1)
+    app.add_handler(MessageHandler(filters.ALL, gift_owner_message), group=1)
+    app.add_handler(CallbackQueryHandler(gift_callback, pattern=r"^(gb:|mg:|box:|use:|mass:)"), group=-1)
     app.add_handler(CommandHandler("aura_start", aura_start), group=-1)
     app.add_handler(CommandHandler("aura_stop", aura_stop), group=-1)
     app.add_handler(CommandHandler("guide", aura_help), group=-1)
