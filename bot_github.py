@@ -2589,6 +2589,7 @@ async def aura_publish_commands(app):
         BotCommand("bomb", "Trigger the daily AURA bomb"),
         BotCommand("roulette", "Spin the AURA roulette"),
         BotCommand("teamupfight", "Start TEAM-UP FIGHT (4 players)"),
+        BotCommand("negativefight", "Fight another negative-AURA player"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
@@ -3594,7 +3595,7 @@ async def aura_roulette(update: Update, context: ContextTypes.DEFAULT_TYPE):
         })
         _aura_save()
         context.job_queue.run_once(
-            roulette_reveal, 10,
+            roulette_reveal, 5,
             data={"chat_id": chat.id, "spin_id": spin_id},
             name=f"roulette_reveal_{chat.id}_{spin_id}"
         )
@@ -3803,7 +3804,10 @@ def _tf_name(player):
     return html_escape(str(player.get("name") or f"Player {player['id']}"))
 
 def _tf_keyboard_join():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Join TEAM-UP FIGHT", callback_data="tf:join")]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Join TEAM-UP FIGHT", callback_data="tf:join")],
+        [InlineKeyboardButton("❌ Close lobby", callback_data="tf:close")],
+    ])
 
 async def teamfight_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat or update.effective_chat.type != "private" or not await _aura_owner(update):
@@ -3889,11 +3893,17 @@ async def teamfight_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _ag(chat.id).get("enabled"):
         return await msg.reply_text("AURA must be active in this group first.")
     g = _tf_group(chat.id)
-    if g.get("lobby"):
-        return await msg.reply_text("A TEAM-UP FIGHT lobby or match is already active in this group.")
-    g["lobby"] = {"status": "joining", "players": [], "chat_id": chat.id, "created": time.time()}
+    if g.get("lobby") or g.get("negative_lobby") or g.get("negative_match"):
+        return await msg.reply_text("Another AURA fight or lobby is already active in this group.")
+    g["lobby"] = {"status": "joining", "players": [], "chat_id": chat.id,
+                  "created": time.time(), "creator_id": user.id, "lobby_message_id": None}
     _teamfight_save()
-    await msg.reply_text("⚔️ TEAM-UP FIGHT\nFour registered AURA players are needed. Join below. Each player has 3 match entries per rolling 24 hours.", reply_markup=_tf_keyboard_join())
+    lobby_message = await msg.reply_text(
+        "⚔️ TEAM-UP FIGHT\nFour registered AURA players are needed. The lobby closes in 3 minutes if it is not full. Each player has 3 match entries per rolling 24 hours.",
+        reply_markup=_tf_keyboard_join()
+    )
+    g["lobby"]["lobby_message_id"] = lobby_message.message_id
+    _teamfight_save()
 
 async def _tf_begin_pairing(context, chat_id, lobby):
     players = lobby["players"]
@@ -4056,6 +4066,28 @@ async def teamfight_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     lobby = _tf_group(chat.id).get("lobby")
     if not lobby:
         return await q.answer("There is no active TEAM-UP FIGHT lobby.", show_alert=True)
+    if data == "tf:close":
+        if lobby.get("status") != "joining":
+            return await q.answer("This lobby can no longer be closed.", show_alert=True)
+        allowed = int(lobby.get("creator_id", 0)) == user.id
+        if not allowed:
+            try:
+                member = await context.bot.get_chat_member(chat.id, user.id)
+                allowed = member.status == "creator"
+            except Exception:
+                allowed = False
+        if not allowed:
+            return await q.answer("Only the lobby creator or group owner can close it.", show_alert=True)
+        message_id = lobby.get("lobby_message_id")
+        _tf_group(chat.id)["lobby"] = None
+        _teamfight_save()
+        await q.answer("Lobby closed.")
+        if message_id:
+            try:
+                await context.bot.delete_message(chat.id, int(message_id))
+            except Exception as exc:
+                print(f"TEAM-UP FIGHT lobby delete failed: {exc}")
+        return
     if data == "tf:join":
         if lobby.get("status") != "joining":
             return await q.answer("The joining phase has ended.", show_alert=True)
@@ -4075,6 +4107,10 @@ async def teamfight_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await q.answer("You joined TEAM-UP FIGHT.")
         await context.bot.send_message(chat.id, f"{name} joined ({len(lobby['players'])}/4).")
         if len(lobby["players"]) == 4:
+            lobby_message_id = lobby.get("lobby_message_id")
+            if lobby_message_id:
+                try: await context.bot.delete_message(chat.id, int(lobby_message_id))
+                except Exception: pass
             await _tf_begin_pairing(context, chat.id, lobby)
         return
     if data.startswith("tf:pick:"):
@@ -4136,16 +4172,183 @@ async def teamfight_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return await _tf_start_match(context, chat.id, lobby, blue, red)
     return await q.answer("Unknown action.", show_alert=True)
 
+# ======================= NEGATIVE AURA FIGHT =======================
+async def negative_fight_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    if not chat or chat.type not in ("group", "supergroup") or not user or not msg:
+        return
+    if not TEAMFIGHT_CONFIG.get("ready") or len(TEAMFIGHT_CONFIG.get("animations", {})) != 8:
+        return await msg.reply_text("Negative Aura Fight is unavailable until TEAM-UP FIGHT animations are configured.")
+    group = _ag(chat.id)
+    player = group.get("players", {}).get(str(user.id))
+    if not player or not player.get("joined"):
+        return await msg.reply_text("Join AURA first with /join.")
+    if int(player.get("score", 0)) >= 0:
+        return await msg.reply_text("Only players with negative AURA can enter this fight.")
+    state = _tf_group(chat.id)
+    if state.get("lobby") or state.get("negative_lobby") or state.get("negative_match"):
+        return await msg.reply_text("Another AURA fight or lobby is already active in this group.")
+    cooldowns = state.setdefault("negative_cooldown", {})
+    remaining = 86400 - (time.time() - float(cooldowns.get(str(user.id), 0) or 0))
+    if remaining > 0:
+        h, rem = divmod(int(remaining), 3600)
+        m = rem // 60
+        return await msg.reply_text(f"You can fight again in {h}h {m}m.")
+    existing = state.get("negative_lobby")
+    if existing:
+        return await msg.reply_text("A Negative Aura Fight challenge is already waiting in this group.")
+    state["negative_lobby"] = {"creator_id": user.id, "creator_name": user.full_name,
+                               "created": time.time(), "message_id": None}
+    _teamfight_save()
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")]])
+    posted = await msg.reply_text(
+        f"⚔️ NEGATIVE AURA FIGHT\n{html_escape(user.full_name)} is looking for another negative-AURA player.\nOnly players with negative AURA can accept.",
+        reply_markup=kb, parse_mode="HTML"
+    )
+    state["negative_lobby"]["message_id"] = posted.message_id
+    _teamfight_save()
+
+async def _negative_fight_begin(context, chat_id, first, second):
+    state = _tf_group(chat_id)
+    duel_id = f"nf-{int(time.time()*1000)}-{random.randint(100,999)}"
+    blue, red = (first, second) if random.choice([True, False]) else (second, first)
+    attacker_color = random.choice(["blue", "red"])
+    attacker = blue if attacker_color == "blue" else red
+    defender = red if attacker_color == "blue" else blue
+    duel = {"id": duel_id, "blue": blue, "red": red, "attacker": attacker, "defender": defender,
+            "attacker_color": attacker_color, "defender_color": "red" if attacker_color == "blue" else "blue",
+            "choices": {}, "deadline": time.time()+10}
+    state["negative_match"] = duel
+    _teamfight_save()
+    role_a = "ATTACKER — choose the attack direction" if attacker_color == "blue" else "DEFENDER — choose the dodge direction"
+    role_d = "DEFENDER — choose the dodge direction" if attacker_color == "blue" else "ATTACKER — choose the attack direction"
+    await context.bot.send_message(chat_id,
+        f"⚔️ NEGATIVE AURA FIGHT\n🔵 {html_escape(blue['name'])} (Blue) vs 🔴 {html_escape(red['name'])} (Red)\n\n"
+        f"{html_escape(attacker['name'])}: {role_a}\n{html_escape(defender['name'])}: {role_d}\n\n"
+        "Both players have 10 seconds. Choose privately.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬆️ UP", callback_data=f"nfmove:{duel_id}:up"), InlineKeyboardButton("⬇️ DOWN", callback_data=f"nfmove:{duel_id}:down")]]),
+        parse_mode="HTML"
+    )
+
+async def negative_fight_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    chat, user = update.effective_chat, update.effective_user
+    data = q.data or ""
+    if not chat or chat.type not in ("group", "supergroup") or not user:
+        return await q.answer("Use this button in the group.", show_alert=True)
+    state = _tf_group(chat.id)
+    if data == "nf:join":
+        waiting = state.get("negative_lobby")
+        if not waiting:
+            return await q.answer("This challenge is no longer available.", show_alert=True)
+        if int(waiting["creator_id"]) == user.id:
+            return await q.answer("You cannot fight yourself.", show_alert=True)
+        group = _ag(chat.id)
+        first_profile = group.get("players", {}).get(str(waiting["creator_id"]))
+        second_profile = group.get("players", {}).get(str(user.id))
+        if not first_profile or not first_profile.get("joined") or not second_profile or not second_profile.get("joined"):
+            return await q.answer("Both players must be registered in AURA.", show_alert=True)
+        if int(first_profile.get("score", 0)) >= 0 or int(second_profile.get("score", 0)) >= 0:
+            return await q.answer("Both players must have negative AURA.", show_alert=True)
+        cooldowns = state.setdefault("negative_cooldown", {})
+        now = time.time()
+        for uid in (int(waiting["creator_id"]), user.id):
+            left = 86400 - (now - float(cooldowns.get(str(uid), 0) or 0))
+            if left > 0:
+                return await q.answer("One of the players is still on the 24-hour cooldown.", show_alert=True)
+        first = {"id": int(waiting["creator_id"]), "name": str(waiting["creator_name"])}
+        try:
+            member = await context.bot.get_chat_member(chat.id, user.id)
+            second_name = member.user.full_name
+        except Exception:
+            second_name = user.full_name
+        second = {"id": user.id, "name": second_name}
+        message_id = waiting.get("message_id")
+        state["negative_lobby"] = None
+        _teamfight_save()
+        await q.answer("Fight accepted!")
+        if message_id:
+            try: await context.bot.delete_message(chat.id, int(message_id))
+            except Exception: pass
+        return await _negative_fight_begin(context, chat.id, first, second)
+    if data.startswith("nfmove:"):
+        parts = data.split(":")
+        duel = state.get("negative_match")
+        if len(parts) != 3 or not duel or duel.get("id") != parts[1] or time.time() > float(duel.get("deadline", 0)):
+            return await q.answer("Time is up or this fight has ended.", show_alert=True)
+        if user.id not in (duel["attacker"]["id"], duel["defender"]["id"]):
+            return await q.answer("Only the two fighters can choose.", show_alert=True)
+        if str(user.id) in duel["choices"]:
+            return await q.answer("Your move is already locked.", show_alert=True)
+        if parts[2] not in ("up", "down"):
+            return await q.answer("Invalid direction.", show_alert=True)
+        duel["choices"][str(user.id)] = parts[2]
+        _teamfight_save()
+        await q.answer("Your move has been registered privately.")
+        if len(duel["choices"]) == 2:
+            await _negative_fight_finish(context, chat.id, state)
+        return
+
+async def _negative_fight_finish(context, chat_id, state):
+    duel = state.get("negative_match")
+    if not duel or duel.get("resolved"):
+        return
+    duel["resolved"] = True
+    attacker, defender = duel["attacker"], duel["defender"]
+    ac = duel["choices"].get(str(attacker["id"]))
+    dc = duel["choices"].get(str(defender["id"]))
+    winner = None
+    if ac and not dc: winner = attacker; why = f"{defender['name']} did not choose in time."
+    elif dc and not ac: winner = defender; why = f"{attacker['name']} did not choose in time."
+    elif not ac and not dc: why = "Neither player chose in time. The fight is a draw."
+    elif ac == dc: winner = attacker; why = f"Same direction ({ac.upper()}) — the attack connected!"
+    else: winner = defender; why = "Different directions — the defender dodged successfully!"
+    ac_dir = ac or "up"
+    dc_dir = dc or ("down" if ac_dir == "up" else "up")
+    idx = next(i for i, item in enumerate(TEAMFIGHT_STATES) if item[0] == duel["attacker_color"] and item[1] == ac_dir and item[2] == duel["defender_color"] and item[3] == dc_dir)
+    await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=why)
+    now = time.time()
+    cooldowns = state.setdefault("negative_cooldown", {})
+    for uid in (attacker["id"], defender["id"]): cooldowns[str(uid)] = now
+    if winner:
+        winning_profile = _ap(chat_id, winner["id"])
+        current = int(winning_profile.get("score", 0))
+        winning_profile["score"] = 10
+        winning_profile.setdefault("history", []).append({
+            "time": now, "amount": 10-current,
+            "reason": "Negative Aura Fight victory", "actor": None
+        })
+        _aura_save()
+        result = f"🏆 {html_escape(winner['name'])} wins and is now at +10 AURA! The loser keeps their current score."
+    else:
+        result = "🤝 The fight is a draw. Neither player's AURA changes. Both players must wait 24 hours before trying again."
+    state["negative_match"] = None
+    _teamfight_save()
+    await context.bot.send_message(chat_id, result, parse_mode="HTML")
+
+# ======================= END NEGATIVE AURA FIGHT =======================
+
 async def teamfight_timeout_tick(context: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     for chat_id, group in list(TEAMFIGHT_CONFIG.get("groups", {}).items()):
         lobby = group.get("lobby")
+        if lobby and lobby.get("status") == "joining" and now - float(lobby.get("created", now)) >= 180 and len(lobby.get("players", [])) < 4:
+            message_id = lobby.get("lobby_message_id")
+            group["lobby"] = None
+            _teamfight_save()
+            if message_id:
+                try: await context.bot.delete_message(int(chat_id), int(message_id))
+                except Exception as exc: print(f"TEAM-UP FIGHT expired lobby delete failed: {exc}")
         duel = lobby.get("current") if lobby and lobby.get("status") == "match" else None
         if duel and not duel.get("resolved") and now >= float(duel.get("deadline", 0)):
             try:
                 await _tf_finish_duel(context, int(chat_id), lobby)
             except Exception as exc:
                 print(f"TEAM-UP FIGHT timeout error: {exc}")
+        negative_duel = group.get("negative_match")
+        if negative_duel and not negative_duel.get("resolved") and now >= float(negative_duel.get("deadline", 0)):
+            try: await _negative_fight_finish(context, int(chat_id), group)
+            except Exception as exc: print(f"Negative Aura Fight timeout error: {exc}")
 
 # ======================= END TEAM-UP FIGHT =======================
 
@@ -4425,7 +4628,22 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             inv["theft"][str(value)]-=1
             await _aura_apply_score(context,gid,target,-value,"Gift theft card",user_id); await _aura_apply_score(context,gid,user_id,value,"Gift theft card",target)
             await q.answer("Theft card used!")
-            return await q.edit_message_text(f"🃏 {html_escape(q.from_user.full_name)} stole {value:,} AURA from player {target}.")
+            try:
+                thief_member = await context.bot.get_chat_member(gid, user_id)
+                thief_name = thief_member.user.full_name
+            except Exception:
+                thief_name = q.from_user.full_name
+            try:
+                victim_member = await context.bot.get_chat_member(gid, target)
+                victim_name = victim_member.user.full_name
+            except Exception:
+                victim_name = str(target_profile.get("name") or "Player")
+            thief_link = f'<a href="tg://user?id={user_id}">{html_escape(thief_name)}</a>'
+            victim_link = f'<a href="tg://user?id={target}">{html_escape(victim_name)}</a>'
+            return await q.edit_message_text(
+                f"🃏 {thief_link} stole {value:,} AURA from {victim_link}.",
+                parse_mode="HTML", disable_web_page_preview=True
+            )
         if str(target) in use["selected"]: return await q.answer("Choose a different player.",show_alert=True)
         if int(inv.get(kind,0))<1: return await q.answer("No items remaining.",show_alert=True)
         amount=random.randint(800,10000) if kind=="superbomb" else random.randint(200,800)
@@ -4497,6 +4715,8 @@ def register_aura_handlers(app):
     app.add_handler(MessageHandler(filters.ANIMATION, roulette_setup_animation), group=-1)
     app.add_handler(CommandHandler("teamfight_setup", teamfight_setup), group=-1)
     app.add_handler(CommandHandler("teamupfight", teamfight_start), group=-1)
+    app.add_handler(CommandHandler("negativefight", negative_fight_start), group=-1)
+    app.add_handler(CallbackQueryHandler(negative_fight_callback, pattern=r"^(nf:|nfmove:)"), group=-1)
     app.add_handler(CallbackQueryHandler(teamfight_setup_callback, pattern=r"^tfsetup:"), group=-1)
     app.add_handler(CallbackQueryHandler(teamfight_callback, pattern=r"^(tf:|tfmove:)"), group=-1)
 
