@@ -4200,7 +4200,10 @@ async def negative_fight_start(update: Update, context: ContextTypes.DEFAULT_TYP
     state["negative_lobby"] = {"creator_id": user.id, "creator_name": user.full_name,
                                "created": time.time(), "message_id": None}
     _teamfight_save()
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")]])
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")],
+        [InlineKeyboardButton("❌ Cancel my lobby", callback_data="nf:cancel")],
+    ])
     posted = await msg.reply_text(
         f"⚔️ NEGATIVE AURA FIGHT\n{html_escape(user.full_name)} is looking for another negative-AURA player.\nOnly players with negative AURA can accept.",
         reply_markup=kb, parse_mode="HTML"
@@ -4237,6 +4240,22 @@ async def negative_fight_callback(update: Update, context: ContextTypes.DEFAULT_
     if not chat or chat.type not in ("group", "supergroup") or not user:
         return await q.answer("Use this button in the group.", show_alert=True)
     state = _tf_group(chat.id)
+    if data == "nf:cancel":
+        waiting = state.get("negative_lobby")
+        if not waiting:
+            return await q.answer("This lobby is no longer active.", show_alert=True)
+        if int(waiting.get("creator_id", 0)) != user.id:
+            return await q.answer("Only the player who opened this lobby can cancel it.", show_alert=True)
+        message_id = waiting.get("message_id")
+        state["negative_lobby"] = None
+        _teamfight_save()
+        await q.answer("Your Negative Fight lobby was cancelled.")
+        if message_id:
+            try:
+                await context.bot.delete_message(chat.id, int(message_id))
+            except Exception as exc:
+                print(f"Negative Aura Fight lobby delete failed: {exc}")
+        return
     if data == "nf:join":
         waiting = state.get("negative_lobby")
         if not waiting:
@@ -4305,8 +4324,18 @@ async def _negative_fight_finish(context, chat_id, state):
     else: winner = defender; why = "Different directions — the defender dodged successfully!"
     ac_dir = ac or "up"
     dc_dir = dc or ("down" if ac_dir == "up" else "up")
-    idx = next(i for i, item in enumerate(TEAMFIGHT_STATES) if item[0] == duel["attacker_color"] and item[1] == ac_dir and item[2] == duel["defender_color"] and item[3] == dc_dir)
-    await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=why)
+    matching_states = [i for i, item in enumerate(TEAMFIGHT_STATES)
+                       if item[0] == duel["attacker_color"]
+                       and item[1] == ac_dir
+                       and item[2] == duel["defender_color"]
+                       and item[3] == dc_dir]
+    if len(matching_states) != 1:
+        raise RuntimeError(f"Negative Fight animation mapping is not unique: {duel['attacker_color']} {ac_dir} / {duel['defender_color']} {dc_dir}")
+    idx = matching_states[0]
+    animation_id = TEAMFIGHT_CONFIG.get("animations", {}).get(str(idx))
+    if not animation_id:
+        raise RuntimeError(f"Negative Fight animation {idx + 1}/8 is missing")
+    await context.bot.send_animation(chat_id, animation_id, caption=why)
     now = time.time()
     cooldowns = state.setdefault("negative_cooldown", {})
     for uid in (attacker["id"], defender["id"]): cooldowns[str(uid)] = now
@@ -4331,6 +4360,16 @@ async def _negative_fight_finish(context, chat_id, state):
 async def teamfight_timeout_tick(context: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     for chat_id, group in list(TEAMFIGHT_CONFIG.get("groups", {}).items()):
+        negative_lobby = group.get("negative_lobby")
+        if negative_lobby and now - float(negative_lobby.get("created", now)) >= 300:
+            message_id = negative_lobby.get("message_id")
+            group["negative_lobby"] = None
+            _teamfight_save()
+            if message_id:
+                try:
+                    await context.bot.delete_message(int(chat_id), int(message_id))
+                except Exception as exc:
+                    print(f"Negative Aura Fight expired lobby delete failed: {exc}")
         lobby = group.get("lobby")
         if lobby and lobby.get("status") == "joining" and now - float(lobby.get("created", now)) >= 180 and len(lobby.get("players", [])) < 4:
             message_id = lobby.get("lobby_message_id")
@@ -4405,7 +4444,19 @@ async def gift_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return await msg.reply_text("Now enter the caption that will appear under the gift-box title.")
     if draft and int(draft.get("owner_id", 0)) == user.id and draft.get("step") == "caption" and text_value:
         draft["caption"] = text_value[:1000]
+        draft["step"] = "validity"
+        _gift_save()
+        return await msg.reply_text("For how many hours should unopened gift boxes remain available? Enter a number from 1 to 720 (for example: 12 or 24).")
+    if draft and int(draft.get("owner_id", 0)) == user.id and draft.get("step") == "validity" and text_value:
+        try:
+            valid_hours = int(text_value.replace(",", "").strip())
+        except ValueError:
+            return await msg.reply_text("Please enter a whole number of hours, from 1 to 720.")
+        if not 1 <= valid_hours <= 720:
+            return await msg.reply_text("Validity must be between 1 and 720 hours.")
+        draft["valid_hours"] = valid_hours
         draft["step"] = "target"
+        _gift_save()
         active = [(gid, g) for gid, g in AURA.get("groups", {}).items() if g.get("enabled")]
         rows = [[("All active AURA groups", "gb:all")]]
         for gid, group in active[:50]:
@@ -4494,12 +4545,14 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else: return await q.answer()
         if not gids: return await q.answer("No active AURA groups found.", show_alert=True)
         cid = str(GIFT_STATE["next_id"]); GIFT_STATE["next_id"] += 1
-        GIFT_STATE["campaigns"][cid] = {"kind":"box", "title":draft.get("occasion","Gift Box"), "caption":draft.get("caption", ""), "groups":gids, "claimed":{}, "created":time.time()}
+        created_at = time.time()
+        valid_hours = max(1, min(720, int(draft.get("valid_hours", 24))))
+        GIFT_STATE["campaigns"][cid] = {"kind":"box", "title":draft.get("occasion","Gift Box"), "caption":draft.get("caption", ""), "groups":gids, "claimed":{}, "created":created_at, "valid_hours":valid_hours, "expires_at":created_at + valid_hours * 3600}
         GIFT_STATE["box_draft"] = None; _gift_save()
         keyboard = _gift_keyboard([[('🎁 Receive your gift box', f"box:open:{cid}")]])
         for gid in gids:
             try:
-                await context.bot.send_message(int(gid), f"🎁 {html_escape(GIFT_STATE['campaigns'][cid]['title'])}\n{html_escape(GIFT_STATE['campaigns'][cid].get('caption',''))}\nA special gift is waiting for you!", reply_markup=keyboard)
+                await context.bot.send_message(int(gid), f"🎁 {html_escape(GIFT_STATE['campaigns'][cid]['title'])}\n{html_escape(GIFT_STATE['campaigns'][cid].get('caption',''))}\nA special gift is waiting for you!\n⏳ Unopened boxes expire in {valid_hours} hours.", reply_markup=keyboard)
             except Exception as exc: print(f"Gift box announcement failed for {gid}: {exc}")
         return await q.edit_message_text(f"Gift boxes activated in {len(gids)} group(s).")
 
@@ -4571,6 +4624,9 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("box:open:"):
         cid=data.split(":",2)[2]; camp=GIFT_STATE.get("campaigns",{}).get(cid)
         if not camp or camp.get("kind")!="box" or str(q.message.chat_id) not in camp.get("groups",[]): return await q.answer("This gift box is unavailable.",show_alert=True)
+        expires_at = camp.get("expires_at")
+        if expires_at is not None and time.time() >= float(expires_at):
+            return await q.answer("This gift box has expired. Unopened boxes are no longer available.", show_alert=True)
         if not _ap(q.message.chat_id,user_id).get("joined"): return await q.answer("Join AURA in this group first.",show_alert=True)
         marker=f"{q.message.chat_id}:{user_id}"
         if marker in camp["claimed"]: return await q.answer("You have already opened your gift box.",show_alert=True)
