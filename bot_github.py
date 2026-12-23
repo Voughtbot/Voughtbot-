@@ -4200,10 +4200,7 @@ async def negative_fight_start(update: Update, context: ContextTypes.DEFAULT_TYP
     state["negative_lobby"] = {"creator_id": user.id, "creator_name": user.full_name,
                                "created": time.time(), "message_id": None}
     _teamfight_save()
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")],
-        [InlineKeyboardButton("❌ Cancel my lobby", callback_data="nf:cancel")],
-    ])
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")]])
     posted = await msg.reply_text(
         f"⚔️ NEGATIVE AURA FIGHT\n{html_escape(user.full_name)} is looking for another negative-AURA player.\nOnly players with negative AURA can accept.",
         reply_markup=kb, parse_mode="HTML"
@@ -4240,22 +4237,6 @@ async def negative_fight_callback(update: Update, context: ContextTypes.DEFAULT_
     if not chat or chat.type not in ("group", "supergroup") or not user:
         return await q.answer("Use this button in the group.", show_alert=True)
     state = _tf_group(chat.id)
-    if data == "nf:cancel":
-        waiting = state.get("negative_lobby")
-        if not waiting:
-            return await q.answer("This lobby is no longer active.", show_alert=True)
-        if int(waiting.get("creator_id", 0)) != user.id:
-            return await q.answer("Only the player who opened this lobby can cancel it.", show_alert=True)
-        message_id = waiting.get("message_id")
-        state["negative_lobby"] = None
-        _teamfight_save()
-        await q.answer("Your Negative Fight lobby was cancelled.")
-        if message_id:
-            try:
-                await context.bot.delete_message(chat.id, int(message_id))
-            except Exception as exc:
-                print(f"Negative Aura Fight lobby delete failed: {exc}")
-        return
     if data == "nf:join":
         waiting = state.get("negative_lobby")
         if not waiting:
@@ -4324,18 +4305,8 @@ async def _negative_fight_finish(context, chat_id, state):
     else: winner = defender; why = "Different directions — the defender dodged successfully!"
     ac_dir = ac or "up"
     dc_dir = dc or ("down" if ac_dir == "up" else "up")
-    matching_states = [i for i, item in enumerate(TEAMFIGHT_STATES)
-                       if item[0] == duel["attacker_color"]
-                       and item[1] == ac_dir
-                       and item[2] == duel["defender_color"]
-                       and item[3] == dc_dir]
-    if len(matching_states) != 1:
-        raise RuntimeError(f"Negative Fight animation mapping is not unique: {duel['attacker_color']} {ac_dir} / {duel['defender_color']} {dc_dir}")
-    idx = matching_states[0]
-    animation_id = TEAMFIGHT_CONFIG.get("animations", {}).get(str(idx))
-    if not animation_id:
-        raise RuntimeError(f"Negative Fight animation {idx + 1}/8 is missing")
-    await context.bot.send_animation(chat_id, animation_id, caption=why)
+    idx = next(i for i, item in enumerate(TEAMFIGHT_STATES) if item[0] == duel["attacker_color"] and item[1] == ac_dir and item[2] == duel["defender_color"] and item[3] == dc_dir)
+    await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=why)
     now = time.time()
     cooldowns = state.setdefault("negative_cooldown", {})
     for uid in (attacker["id"], defender["id"]): cooldowns[str(uid)] = now
@@ -4360,16 +4331,6 @@ async def _negative_fight_finish(context, chat_id, state):
 async def teamfight_timeout_tick(context: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     for chat_id, group in list(TEAMFIGHT_CONFIG.get("groups", {}).items()):
-        negative_lobby = group.get("negative_lobby")
-        if negative_lobby and now - float(negative_lobby.get("created", now)) >= 300:
-            message_id = negative_lobby.get("message_id")
-            group["negative_lobby"] = None
-            _teamfight_save()
-            if message_id:
-                try:
-                    await context.bot.delete_message(int(chat_id), int(message_id))
-                except Exception as exc:
-                    print(f"Negative Aura Fight expired lobby delete failed: {exc}")
         lobby = group.get("lobby")
         if lobby and lobby.get("status") == "joining" and now - float(lobby.get("created", now)) >= 180 and len(lobby.get("players", [])) < 4:
             message_id = lobby.get("lobby_message_id")
@@ -4444,19 +4405,7 @@ async def gift_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return await msg.reply_text("Now enter the caption that will appear under the gift-box title.")
     if draft and int(draft.get("owner_id", 0)) == user.id and draft.get("step") == "caption" and text_value:
         draft["caption"] = text_value[:1000]
-        draft["step"] = "validity"
-        _gift_save()
-        return await msg.reply_text("For how many hours should unopened gift boxes remain available? Enter a number from 1 to 720 (for example: 12 or 24).")
-    if draft and int(draft.get("owner_id", 0)) == user.id and draft.get("step") == "validity" and text_value:
-        try:
-            valid_hours = int(text_value.replace(",", "").strip())
-        except ValueError:
-            return await msg.reply_text("Please enter a whole number of hours, from 1 to 720.")
-        if not 1 <= valid_hours <= 720:
-            return await msg.reply_text("Validity must be between 1 and 720 hours.")
-        draft["valid_hours"] = valid_hours
         draft["step"] = "target"
-        _gift_save()
         active = [(gid, g) for gid, g in AURA.get("groups", {}).items() if g.get("enabled")]
         rows = [[("All active AURA groups", "gb:all")]]
         for gid, group in active[:50]:
@@ -4545,14 +4494,12 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else: return await q.answer()
         if not gids: return await q.answer("No active AURA groups found.", show_alert=True)
         cid = str(GIFT_STATE["next_id"]); GIFT_STATE["next_id"] += 1
-        created_at = time.time()
-        valid_hours = max(1, min(720, int(draft.get("valid_hours", 24))))
-        GIFT_STATE["campaigns"][cid] = {"kind":"box", "title":draft.get("occasion","Gift Box"), "caption":draft.get("caption", ""), "groups":gids, "claimed":{}, "created":created_at, "valid_hours":valid_hours, "expires_at":created_at + valid_hours * 3600}
+        GIFT_STATE["campaigns"][cid] = {"kind":"box", "title":draft.get("occasion","Gift Box"), "caption":draft.get("caption", ""), "groups":gids, "claimed":{}, "created":time.time()}
         GIFT_STATE["box_draft"] = None; _gift_save()
         keyboard = _gift_keyboard([[('🎁 Receive your gift box', f"box:open:{cid}")]])
         for gid in gids:
             try:
-                await context.bot.send_message(int(gid), f"🎁 {html_escape(GIFT_STATE['campaigns'][cid]['title'])}\n{html_escape(GIFT_STATE['campaigns'][cid].get('caption',''))}\nA special gift is waiting for you!\n⏳ Unopened boxes expire in {valid_hours} hours.", reply_markup=keyboard)
+                await context.bot.send_message(int(gid), f"🎁 {html_escape(GIFT_STATE['campaigns'][cid]['title'])}\n{html_escape(GIFT_STATE['campaigns'][cid].get('caption',''))}\nA special gift is waiting for you!", reply_markup=keyboard)
             except Exception as exc: print(f"Gift box announcement failed for {gid}: {exc}")
         return await q.edit_message_text(f"Gift boxes activated in {len(gids)} group(s).")
 
@@ -4624,9 +4571,6 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("box:open:"):
         cid=data.split(":",2)[2]; camp=GIFT_STATE.get("campaigns",{}).get(cid)
         if not camp or camp.get("kind")!="box" or str(q.message.chat_id) not in camp.get("groups",[]): return await q.answer("This gift box is unavailable.",show_alert=True)
-        expires_at = camp.get("expires_at")
-        if expires_at is not None and time.time() >= float(expires_at):
-            return await q.answer("This gift box has expired. Unopened boxes are no longer available.", show_alert=True)
         if not _ap(q.message.chat_id,user_id).get("joined"): return await q.answer("Join AURA in this group first.",show_alert=True)
         marker=f"{q.message.chat_id}:{user_id}"
         if marker in camp["claimed"]: return await q.answer("You have already opened your gift box.",show_alert=True)
@@ -4779,6 +4723,147 @@ def register_aura_handlers(app):
 # ===================== END AURA GAME ADD-ON =====================
 
 
+# ===================== MEMBER VERIFICATION =====================
+from telegram.ext import ApplicationHandlerStop
+from telegram import InlineKeyboardMarkup, InlineKeyboardButton
+from html import escape as _verify_escape
+
+VERIFY_FILE = persistent_file('member_verification.json')
+VERIFY = _load_json_dict(VERIFY_FILE, {})
+
+def _vgroup(cid):
+    return VERIFY.setdefault(str(cid), {'enabled': False, 'pending': {}, 'special': []})
+
+def _vsave():
+    _save_json(VERIFY_FILE, VERIFY)
+
+def _vname(user):
+    name = _verify_escape(user.full_name)
+    return f'<a href="tg://user?id={user.id}">{name}</a>'
+
+async def _vauthorized(context, cid, uid):
+    g = _vgroup(cid)
+    if str(uid) in g.get('special', []):
+        return True
+    try:
+        m = await context.bot.get_chat_member(cid, uid)
+        return m.status in ('creator', 'administrator')
+    except Exception:
+        return False
+
+async def _vjoin(update, context):
+    e = update.chat_member
+    if not e or e.chat.type not in ('group', 'supergroup'): return
+    g = _vgroup(e.chat.id)
+    if not g.get('enabled'): return
+    def inside(m):
+        return m.status in ('member','administrator','creator') or (m.status == 'restricted' and m.is_member)
+    if inside(e.old_chat_member) or not inside(e.new_chat_member): return
+    u = e.new_chat_member.user
+    if u.is_bot: return
+    # Only joins observed after enabling are pending; never scan existing members.
+    g.setdefault('pending', {})[str(u.id)] = {'notice': None}
+    _vsave()
+
+async def _vguard(update, context):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or chat.type not in ('group','supergroup') or not user or user.is_bot: return
+    g = _vgroup(chat.id)
+    p = g.get('pending', {}).get(str(user.id))
+    if not g.get('enabled') or p is None: return
+    # Service join messages are not messages from the joining member.
+    if msg.new_chat_members or msg.left_chat_member: return
+    try:
+        await msg.delete()
+    except Exception as exc:
+        print('Verification delete failed:', exc)
+        raise ApplicationHandlerStop
+    if not p.get('notice'):
+        try:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton('✅ Verify Identity', callback_data=f'verify:{user.id}:yes'), InlineKeyboardButton('⏳ Not Now', callback_data=f'verify:{user.id}:no')]])
+            notice = await context.bot.send_message(chat.id, f'🔐 {_vname(user)} wants to send messages in this group.\nDo you confirm their identity?', parse_mode='HTML', reply_markup=kb)
+            p['notice'] = notice.message_id
+            _vsave()
+        except Exception as exc:
+            print('Verification notice failed:', exc)
+    raise ApplicationHandlerStop
+
+async def _vcontrol(update, context):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or chat.type not in ('group','supergroup') or not user: return
+    if not await _vauthorized(context, chat.id, user.id): return
+    g = _vgroup(chat.id)
+    text = (msg.text or '').strip()
+    cmd = text.split()[0].split('@')[0].lower() if text else ''
+    if cmd == '/verification':
+        # Only administrators can change the mode.
+        try:
+            m = await context.bot.get_chat_member(chat.id, user.id)
+            if m.status not in ('creator','administrator'): return
+        except Exception: return
+        arg = text.split()[1].lower() if len(text.split()) > 1 else 'status'
+        if arg in ('on','off'):
+            g['enabled'] = arg == 'on'; _vsave()
+        await msg.reply_text('Member verification: ' + ('ON' if g['enabled'] else 'OFF'), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('🟢 Enable', callback_data='vconfig:on'), InlineKeyboardButton('🔴 Disable', callback_data='vconfig:off')]]))
+        return
+    if _norm(text) == _norm('عضو ویژه وات') and msg.reply_to_message and msg.reply_to_message.from_user:
+        try:
+            m = await context.bot.get_chat_member(chat.id, user.id)
+            if m.status not in ('creator','administrator'): return
+        except Exception: return
+        target = msg.reply_to_message.from_user
+        if target.is_bot: return
+        if str(target.id) not in g['special']: g['special'].append(str(target.id))
+        _vsave(); await msg.reply_text('Special verifier added.'); return
+    if ('تایید هویت' in _norm(text).replace('ئ','ی') or 'verify identity' in _norm(text).lower()) and msg.reply_to_message and msg.reply_to_message.from_user:
+        target = msg.reply_to_message.from_user
+    elif ('تایید هویت' in _norm(text).replace('ئ','ی') or 'verify identity' in _norm(text).lower()) and msg.entities:
+        target = next((e.user for e in msg.entities if e.type == 'text_mention' and e.user), None)
+        if not target:
+            match = re.search(r'@([A-Za-z0-9_]+)', text)
+            if match:
+                for uid in g['pending']:
+                    try:
+                        m = await context.bot.get_chat_member(chat.id, int(uid))
+                        if (m.user.username or '').lower() == match.group(1).lower(): target = m.user; break
+                    except Exception: pass
+    else: return
+    if target and str(target.id) in g['pending']:
+        g['pending'].pop(str(target.id), None); _vsave()
+        await msg.reply_text('Identity verified.');
+
+async def _vconfig(update, context):
+    q = update.callback_query
+    if not q or not q.message: return
+    cid = q.message.chat.id
+    try:
+        m = await context.bot.get_chat_member(cid, q.from_user.id)
+        if m.status not in ('creator', 'administrator'):
+            await q.answer('Admins only.', show_alert=True); return
+    except Exception:
+        await q.answer('Cannot verify permissions.', show_alert=True); return
+    g = _vgroup(cid); g['enabled'] = q.data == 'vconfig:on'; _vsave()
+    await q.answer('Saved.')
+    await q.edit_message_text('Member verification: ' + ('ON' if g['enabled'] else 'OFF'), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('🟢 Enable', callback_data='vconfig:on'), InlineKeyboardButton('🔴 Disable', callback_data='vconfig:off')]]))
+
+async def _vbutton(update, context):
+    q = update.callback_query
+    if not q or not q.message: return
+    cid = q.message.chat.id
+    if not await _vauthorized(context, cid, q.from_user.id):
+        await q.answer('Not authorized.', show_alert=True); return
+    _, uid, action = q.data.split(':')
+    g = _vgroup(cid); p = g.get('pending', {}).get(uid)
+    if not p:
+        await q.answer('Request already closed.'); return
+    if action == 'yes':
+        g['pending'].pop(uid, None); _vsave()
+        await q.answer('Verified.'); await q.edit_message_text('✅ Identity verified.')
+    else:
+        p['notice'] = 'deferred'; _vsave()
+        await q.answer('Not verified.'); await q.edit_message_text('⏳ Verification deferred.')
+
+
 def main():
 
     app = (
@@ -4792,6 +4877,11 @@ def main():
     .build()
 )
 
+    app.add_handler(CallbackQueryHandler(_vconfig, pattern=r"^vconfig:(on|off)$"), group=-101)
+    app.add_handler(ChatMemberHandler(_vjoin, ChatMemberHandler.CHAT_MEMBER), group=-101)
+    app.add_handler(CallbackQueryHandler(_vbutton, pattern=r"^verify:[0-9]+:(yes|no)$"), group=-101)
+    app.add_handler(MessageHandler(filters.ALL, _vguard), group=-100)
+    app.add_handler(MessageHandler(filters.TEXT, _vcontrol), group=-99)
     register_aura_handlers(app)
 
     app.add_handler(
