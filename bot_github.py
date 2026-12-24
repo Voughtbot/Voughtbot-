@@ -5003,7 +5003,7 @@ async def penalty_cb(update,context):
         if l['status']!='joining' or u.id==l['creator']: return await q.answer('Cannot join.',show_alert=True)
         if not _ap(chat.id,u.id).get('joined'): return await q.answer('Join AURA first.',show_alert=True)
         if len([t for t in g['losses'].get(str(u.id),[]) if time.time()-t<86400])>=8: return await q.answer('Penalty cooldown active.',show_alert=True)
-        l['players'].append({'id':u.id,'name':u.full_name}); l['status']='match'; _psave(); await q.answer('Accepted.')
+        l['players'].append({'id':u.id,'name':u.full_name}); l.update(status='match', kicks=[], goals=[0,0], taken=[0,0], choices={}, resolving=False); _psave(); await q.answer('Accepted.')
         try: await q.delete_message()
         except Exception: pass
         await _pnext(context,chat.id,l)
@@ -5023,6 +5023,10 @@ async def penalty_tick(context):
             if l.get('message'):
                 try: await context.bot.delete_message(int(cid),l['message'])
                 except Exception: pass
+        elif l['status']=='match' and 'kicks' not in l:
+            # Recover a lobby stuck at acceptance by the previous version.
+            l.update(kicks=[], goals=[0,0], taken=[0,0], choices={}, resolving=False)
+            await _pnext(context,int(cid),l)
         elif l['status']=='match' and time.time()>=l.get('deadline',0):
             await _pfinishkick(context,int(cid),l)
 
