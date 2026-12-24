@@ -2758,6 +2758,7 @@ async def aura_profile(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not p.get("joined"): return await update.effective_message.reply_text("This user has not joined AURA.")
     name=nicknames.get(str(target.id)) or target.full_name
     lines=[name,f"AURA: {p['score']}",f"Rank: {_arank(p['score'])}"]
+    if int(p.get("penalty_wins", 0)) > 10: lines.append("Title: Striker")
     for q in AURA_QUESTIONS:
         ans=p.get("answers",{}).get(str(AURA_QUESTIONS.index(q)))
         if ans: lines.append(f"{q[5]}: {ans}")
@@ -3893,7 +3894,7 @@ async def teamfight_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _ag(chat.id).get("enabled"):
         return await msg.reply_text("AURA must be active in this group first.")
     g = _tf_group(chat.id)
-    if g.get("lobby") or g.get("negative_lobby") or g.get("negative_match"):
+    if _pg(chat.id).get("lobby") or g.get("lobby") or g.get("negative_lobby") or g.get("negative_match"):
         return await msg.reply_text("Another AURA fight or lobby is already active in this group.")
     g["lobby"] = {"status": "joining", "players": [], "chat_id": chat.id,
                   "created": time.time(), "creator_id": user.id, "lobby_message_id": None}
@@ -3996,7 +3997,8 @@ async def _tf_finish_duel(context, chat_id, lobby):
     defender_dir = dc or ("down" if attacker_dir == "up" else "up")
     idx = next(i for i,s in enumerate(TEAMFIGHT_STATES) if s[0] == attacker_color and s[1] == attacker_dir and s[2] == duel["defender_color"] and s[3] == defender_dir)
     _teamfight_save()
-    await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=f"{why}\n{result}")
+    if ac and dc:
+        await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=f"{why}\n{result}")
     if int(lobby["round"]) < 2:
         lobby["round"] = 2
         _teamfight_save()
@@ -4186,7 +4188,7 @@ async def negative_fight_start(update: Update, context: ContextTypes.DEFAULT_TYP
     if int(player.get("score", 0)) >= 0:
         return await msg.reply_text("Only players with negative AURA can enter this fight.")
     state = _tf_group(chat.id)
-    if state.get("lobby") or state.get("negative_lobby") or state.get("negative_match"):
+    if _pg(chat.id).get("lobby") or state.get("lobby") or state.get("negative_lobby") or state.get("negative_match"):
         return await msg.reply_text("Another AURA fight or lobby is already active in this group.")
     cooldowns = state.setdefault("negative_cooldown", {})
     remaining = 86400 - (time.time() - float(cooldowns.get(str(user.id), 0) or 0))
@@ -4200,7 +4202,7 @@ async def negative_fight_start(update: Update, context: ContextTypes.DEFAULT_TYP
     state["negative_lobby"] = {"creator_id": user.id, "creator_name": user.full_name,
                                "created": time.time(), "message_id": None}
     _teamfight_save()
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")]])
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ Accept Negative Fight", callback_data="nf:join")], [InlineKeyboardButton("❌ Close lobby", callback_data="nf:close")]])
     posted = await msg.reply_text(
         f"⚔️ NEGATIVE AURA FIGHT\n{html_escape(user.full_name)} is looking for another negative-AURA player.\nOnly players with negative AURA can accept.",
         reply_markup=kb, parse_mode="HTML"
@@ -4237,6 +4239,20 @@ async def negative_fight_callback(update: Update, context: ContextTypes.DEFAULT_
     if not chat or chat.type not in ("group", "supergroup") or not user:
         return await q.answer("Use this button in the group.", show_alert=True)
     state = _tf_group(chat.id)
+    if data == "nf:close":
+        waiting = state.get("negative_lobby")
+        if not waiting: return await q.answer("Lobby closed.", show_alert=True)
+        allowed = int(waiting["creator_id"]) == user.id
+        if not allowed:
+            try: allowed = (await context.bot.get_chat_member(chat.id, user.id)).status == "creator"
+            except Exception: pass
+        if not allowed: return await q.answer("Only the creator can close this lobby.", show_alert=True)
+        state["negative_lobby"] = None
+        _teamfight_save()
+        await q.answer("Lobby closed.")
+        try: await q.delete_message()
+        except Exception: pass
+        return
     if data == "nf:join":
         waiting = state.get("negative_lobby")
         if not waiting:
@@ -4306,7 +4322,8 @@ async def _negative_fight_finish(context, chat_id, state):
     ac_dir = ac or "up"
     dc_dir = dc or ("down" if ac_dir == "up" else "up")
     idx = next(i for i, item in enumerate(TEAMFIGHT_STATES) if item[0] == duel["attacker_color"] and item[1] == ac_dir and item[2] == duel["defender_color"] and item[3] == dc_dir)
-    await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=why)
+    if ac and dc:
+        await context.bot.send_animation(chat_id, TEAMFIGHT_CONFIG["animations"][str(idx)], caption=why)
     now = time.time()
     cooldowns = state.setdefault("negative_cooldown", {})
     for uid in (attacker["id"], defender["id"]): cooldowns[str(uid)] = now
@@ -4331,11 +4348,19 @@ async def _negative_fight_finish(context, chat_id, state):
 async def teamfight_timeout_tick(context: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     for chat_id, group in list(TEAMFIGHT_CONFIG.get("groups", {}).items()):
+        waiting = group.get("negative_lobby")
+        if waiting and now - float(waiting.get("created", now)) >= 180:
+            group["negative_lobby"] = None
+            _teamfight_save()
+            if waiting.get("message_id"):
+                try: await context.bot.delete_message(int(chat_id), int(waiting["message_id"]))
+                except Exception: pass
         lobby = group.get("lobby")
         if lobby and lobby.get("status") == "joining" and now - float(lobby.get("created", now)) >= 180 and len(lobby.get("players", [])) < 4:
             message_id = lobby.get("lobby_message_id")
             group["lobby"] = None
             _teamfight_save()
+            lobby = None
             if message_id:
                 try: await context.bot.delete_message(int(chat_id), int(message_id))
                 except Exception as exc: print(f"TEAM-UP FIGHT expired lobby delete failed: {exc}")
@@ -4864,6 +4889,144 @@ async def _vbutton(update, context):
         await q.answer('Not verified.'); await q.edit_message_text('⏳ Verification deferred.')
 
 
+# ===================== PENALTY SHOOTOUT =====================
+PEN_FILE = persistent_file('penalty_shootout.json')
+PEN = _load_json_dict(PEN_FILE, {})
+PEN.setdefault('groups', {})
+PEN.setdefault('animations', {})
+PEN.setdefault('draft', None)
+PEN_DIR = ('left', 'center', 'right')
+
+def _psave(): _save_json(PEN_FILE, PEN)
+def _pg(cid): return PEN['groups'].setdefault(str(cid), {'lobby': None, 'losses': {}})
+def _pkey(color, shot, keeper): return f'{color}:{shot}:{keeper}'
+
+async def penalty_setup(update, context):
+    if not update.effective_chat or update.effective_chat.type != 'private' or not await _aura_owner(update): return
+    PEN['draft'] = {'step': 0, 'animations': {}}; _psave()
+    await update.effective_message.reply_text('Penalty GIF setup: send GIF 1/18. Blue shooter, shot LEFT, keeper LEFT. Send one GIF at a time. /penalty_setup restarts.')
+
+def _pstep(i):
+    color = 'blue' if i < 9 else 'red'
+    return color, PEN_DIR[(i % 9)//3], PEN_DIR[i % 3]
+
+async def penalty_media(update, context):
+    if not update.effective_chat or update.effective_chat.type != 'private' or not await _aura_owner(update): return
+    d = PEN.get('draft'); msg = update.effective_message
+    if not d or d['step'] >= 18 or not msg: return
+    media = msg.animation or msg.video
+    if not media: return
+    i = d['step']; color, shot, keeper = _pstep(i)
+    d['animations'][_pkey(color, shot, keeper)] = media.file_id
+    d['step'] += 1; _psave()
+    if d['step'] < 18:
+        c,s,k = _pstep(d['step'])
+        await msg.reply_text(f'Next GIF {d["step"]+1}/18: {c.upper()} shooter, shot {s.upper()}, keeper {k.upper()}.')
+    else:
+        for key, fid in d['animations'].items():
+            try: await context.bot.send_animation(update.effective_chat.id, fid, caption=key)
+            except Exception as exc: print('Penalty preview:', exc)
+        await msg.reply_text('Save these 18 GIFs?', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Save',callback_data='pset:yes'), InlineKeyboardButton('Cancel',callback_data='pset:no')]]))
+
+async def penalty_setup_cb(update, context):
+    q=update.callback_query
+    if not await _aura_owner(update): return await q.answer('Owner only.', show_alert=True)
+    d=PEN.get('draft')
+    if not d: return await q.answer('No setup active.')
+    if q.data=='pset:yes' and len(d['animations'])==18: PEN['animations']=dict(d['animations'])
+    PEN['draft']=None; _psave(); await q.answer('Saved.' if q.data=='pset:yes' else 'Cancelled.'); await q.edit_message_text('Penalty setup finished.')
+
+async def penalty_start(update, context):
+    chat,user,msg=update.effective_chat,update.effective_user,update.effective_message
+    if not chat or chat.type not in ('group','supergroup') or not user: return
+    if not _ag(chat.id).get('enabled') or not _ap(chat.id,user.id).get('joined'): return await msg.reply_text('Join AURA first with /join.')
+    if len(PEN['animations'])!=18: return await msg.reply_text('Owner must configure /penalty_setup in private chat first.')
+    g=_pg(chat.id); tf=_tf_group(chat.id)
+    if g['lobby'] or tf.get('lobby') or tf.get('negative_lobby') or tf.get('negative_match'): return await msg.reply_text('Another fight or lobby is active.')
+    losses=g['losses'].get(str(user.id),[])
+    if len([t for t in losses if time.time()-t<86400])>=8: return await msg.reply_text('Penalty cooldown active.')
+    l={'creator':user.id,'players':[{'id':user.id,'name':user.full_name}], 'created':time.time(),'status':'joining','message':None,'id':str(int(time.time()*1000))}
+    g['lobby']=l; _psave()
+    m=await msg.reply_text('⚽ PENALTY SHOOTOUT — waiting for an opponent. Lobby closes in 3 minutes.', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Accept',callback_data='pen:join:'+l['id'])],[InlineKeyboardButton('❌ Close lobby',callback_data='pen:close:'+l['id'])]]))
+    l['message']=m.message_id; _psave()
+
+def _pturn(l):
+    n=len(l['kicks']); return n%2, 1-n%2
+
+def _pdone(l):
+    goals=l['goals']; taken=l['taken']
+    if max(taken)<=5:
+        for i in (0,1):
+            if goals[i]>goals[1-i]+max(0,5-taken[1-i]): return i
+    if min(taken)>=5 and taken[0]==taken[1] and goals[0]!=goals[1]: return 0 if goals[0]>goals[1] else 1
+    return None
+
+async def _pnext(context,cid,l):
+    shooter,keeper=_pturn(l); l['choices']={}; l['resolving']=False; l['deadline']=time.time()+20; _psave()
+    buttons=lambda role: [[InlineKeyboardButton(d.upper(),callback_data=f'pen:{role}:{l["id"]}:{d}') for d in PEN_DIR]]
+    await context.bot.send_message(cid,f'⚽ Kick {len(l["kicks"])+1} | Blue {l["goals"][0]} – {l["goals"][1]} Red\n{l["players"][shooter]["name"]}: shoot\n{l["players"][keeper]["name"]}: save\n20 seconds.',reply_markup=InlineKeyboardMarkup(buttons('shot')+buttons('keep')))
+
+async def _pfinishkick(context,cid,l):
+    if l.get('status')!='match' or l.get('resolving'): return
+    l['resolving']=True
+    s,k=_pturn(l); choices=l['choices']; shot=choices.get('shot'); keep=choices.get('keep')
+    goal=bool(shot and (not keep or shot!=keep)); l['goals'][s]+=int(goal); l['taken'][s]+=1; l['kicks'].append([shot,keep,goal]); l['deadline']=time.time()+3600
+    winner=_pdone(l); _psave()
+    if shot and keep:
+        fid=PEN['animations'].get(_pkey(('blue','red')[s],shot,keep))
+        if fid:
+            try: await context.bot.send_animation(cid,fid,caption='⚽ Goal!' if goal else '🧤 Saved!')
+            except Exception as exc: print('Penalty GIF:',exc)
+    else: await context.bot.send_message(cid,'⚽ Goal (keeper timeout).' if goal else '❌ Miss (shooter timeout).')
+    if winner is not None:
+        g=_pg(cid); win=l['players'][winner]; lose=l['players'][1-winner]; now=time.time()
+        for player,amount in ((win,100),(lose,-250)):
+            await _aura_apply_score(context,cid,player['id'],amount,'Penalty shootout')
+        wp=_ap(cid,win['id']); wp['penalty_wins']=int(wp.get('penalty_wins',0))+1
+        g['losses'][str(lose['id'])]=[t for t in g['losses'].get(str(lose['id']),[]) if now-t<86400]+[now]
+        g['lobby']=None; _psave(); _aura_save()
+        await context.bot.send_message(cid,f'🏆 {win["name"]} wins {l["goals"][0]}–{l["goals"][1]}! +100 AURA. {lose["name"]}: -250 AURA.')
+    else: await _pnext(context,cid,l)
+
+async def penalty_cb(update,context):
+    q=update.callback_query; chat=update.effective_chat; u=q.from_user; parts=q.data.split(':')
+    if not chat or chat.type not in ('group','supergroup') or len(parts)<3: return await q.answer('Group only.')
+    g=_pg(chat.id); l=g.get('lobby')
+    if not l or l['id']!=parts[2]: return await q.answer('Lobby expired.',show_alert=True)
+    action=parts[1]
+    if action=='close':
+        if l['status']!='joining' or u.id!=l['creator']: return await q.answer('Creator only.',show_alert=True)
+        g['lobby']=None; _psave(); await q.answer('Closed.');
+        try: await q.delete_message()
+        except Exception: pass
+    elif action=='join':
+        if l['status']!='joining' or u.id==l['creator']: return await q.answer('Cannot join.',show_alert=True)
+        if not _ap(chat.id,u.id).get('joined'): return await q.answer('Join AURA first.',show_alert=True)
+        if len([t for t in g['losses'].get(str(u.id),[]) if time.time()-t<86400])>=8: return await q.answer('Penalty cooldown active.',show_alert=True)
+        l['players'].append({'id':u.id,'name':u.full_name}); l['status']='match'; _psave(); await q.answer('Accepted.')
+        try: await q.delete_message()
+        except Exception: pass
+        await _pnext(context,chat.id,l)
+    elif action in ('shot','keep') and len(parts)==4:
+        if l['status']!='match' or time.time()>=l['deadline'] or parts[3] not in PEN_DIR: return await q.answer('Time is up.',show_alert=True)
+        s,k=_pturn(l); expected=l['players'][s if action=='shot' else k]['id']
+        if u.id!=expected or action in l['choices']: return await q.answer('Not your choice or already locked.',show_alert=True)
+        l['choices'][action]=parts[3]; _psave(); await q.answer('Choice locked.')
+        if len(l['choices'])==2: await _pfinishkick(context,chat.id,l)
+
+async def penalty_tick(context):
+    for cid,g in list(PEN['groups'].items()):
+        l=g.get('lobby')
+        if not l: continue
+        if l['status']=='joining' and time.time()-l['created']>=180:
+            g['lobby']=None; _psave()
+            if l.get('message'):
+                try: await context.bot.delete_message(int(cid),l['message'])
+                except Exception: pass
+        elif l['status']=='match' and time.time()>=l.get('deadline',0):
+            await _pfinishkick(context,int(cid),l)
+
+
 def main():
 
     app = (
@@ -4882,6 +5045,11 @@ def main():
     app.add_handler(CallbackQueryHandler(_vbutton, pattern=r"^verify:[0-9]+:(yes|no)$"), group=-101)
     app.add_handler(MessageHandler(filters.ALL, _vguard), group=-100)
     app.add_handler(MessageHandler(filters.TEXT, _vcontrol), group=-99)
+    app.add_handler(CommandHandler('penalty_setup', penalty_setup), group=-1)
+    app.add_handler(CommandHandler('penalty', penalty_start), group=-1)
+    app.add_handler(CallbackQueryHandler(penalty_setup_cb, pattern=r'^pset:(yes|no)$'), group=-1)
+    app.add_handler(CallbackQueryHandler(penalty_cb, pattern=r'^pen:'), group=-1)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.ANIMATION | filters.VIDEO), penalty_media), group=-1)
     register_aura_handlers(app)
 
     app.add_handler(
@@ -4904,6 +5072,7 @@ def main():
         job_kwargs={"misfire_grace_time": None}
     )
     app.job_queue.run_repeating(teamfight_timeout_tick, interval=1, first=1, job_kwargs={"misfire_grace_time": None})
+    app.job_queue.run_repeating(penalty_tick, interval=1, first=1)
     print("Bot started...")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
