@@ -2590,6 +2590,7 @@ async def aura_publish_commands(app):
         BotCommand("roulette", "Spin the AURA roulette"),
         BotCommand("teamupfight", "Start TEAM-UP FIGHT (4 players)"),
         BotCommand("negativefight", "Fight another negative-AURA player"),
+        BotCommand("penalty", "Start a penalty shootout"),
         BotCommand("aura_start", "Start AURA (group owner)"),
         BotCommand("aura_stop", "Stop AURA (group owner)"),
     ]
@@ -3953,8 +3954,8 @@ async def _tf_begin_round(context, chat_id, lobby):
                         "attacker_color": attacker_color, "defender_color": "red" if attacker_color == "blue" else "blue",
                         "choices": {}, "deadline": time.time()+10}
     _teamfight_save()
-    role = "ATTACKER — choose the attack direction" if attacker_color == "blue" else "DEFENDER — choose the dodge direction"
-    other_role = "DEFENDER — choose the dodge direction" if attacker_color == "blue" else "ATTACKER — choose the attack direction"
+    role = "ATTACKER — choose the attack direction"
+    other_role = "DEFENDER — choose the dodge direction"
     await context.bot.send_message(chat_id,
         f"🥊 ROUND {rnd}\n🔵 {lobby['current']['blue']['name']} vs 🔴 {lobby['current']['red']['name']}\n\n"
         f"{attacker['name']}: {role}\n{defender['name']}: {other_role}\n\nBoth players have 10 seconds. Your choice is private and will not be shown in the group.",
@@ -4222,8 +4223,8 @@ async def _negative_fight_begin(context, chat_id, first, second):
             "choices": {}, "deadline": time.time()+10}
     state["negative_match"] = duel
     _teamfight_save()
-    role_a = "ATTACKER — choose the attack direction" if attacker_color == "blue" else "DEFENDER — choose the dodge direction"
-    role_d = "DEFENDER — choose the dodge direction" if attacker_color == "blue" else "ATTACKER — choose the attack direction"
+    role_a = "ATTACKER — choose the attack direction"
+    role_d = "DEFENDER — choose the dodge direction"
     await context.bot.send_message(chat_id,
         f"⚔️ NEGATIVE AURA FIGHT\n🔵 {html_escape(blue['name'])} (Blue) vs 🔴 {html_escape(red['name'])} (Red)\n\n"
         f"{html_escape(attacker['name'])}: {role_a}\n{html_escape(defender['name'])}: {role_d}\n\n"
